@@ -1,0 +1,24 @@
+name: Source checks
+on:
+  workflow_dispatch:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Build tray and run local tests
+        shell: pwsh
+        run: |
+          ./windows/build.cmd
+          if ($LASTEXITCODE) { exit 1 }
+          node windows/session-test.mjs
+          if ($LASTEXITCODE) { exit 1 }
+          node windows/resume-test.mjs

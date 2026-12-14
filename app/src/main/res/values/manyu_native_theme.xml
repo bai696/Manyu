@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Override library colors for retained XML/View reader containers. -->
+<resources>
+    <color name="tachiyomi_primary">#7652B8</color>
+    <color name="tachiyomi_onPrimary">#FFFFFF</color>
+    <color name="tachiyomi_primaryContainer">#EADFF8</color>
+    <color name="tachiyomi_onPrimaryContainer">#302044</color>
+    <color name="tachiyomi_secondary">#7652B8</color>
+    <color name="tachiyomi_onSecondary">#FFFFFF</color>
+    <color name="tachiyomi_secondaryContainer">#EADFF8</color>
+    <color name="tachiyomi_onSecondaryContainer">#302044</color>
+    <color name="tachiyomi_tertiary">#366A50</color>
+    <color name="tachiyomi_onTertiary">#FFFFFF</color>
+    <color name="tachiyomi_background">#F8F7FB</color>
+    <color name="tachiyomi_onBackground">#20202A</color>
+    <color name="tachiyomi_surface">#FFFFFF</color>
+    <color name="tachiyomi_onSurface">#20202A</color>
+    <color name="tachiyomi_surfaceVariant">#F0EDF5</color>
+    <color name="tachiyomi_onSurfaceVariant">#646477</color>
+    <color name="tachiyomi_surfaceTint">#7652B8</color>
+    <color name="tachiyomi_outline">#797386</color>
+    <color name="tachiyomi_outlineVariant">#E7E4ED</color>
+    <color name="tachiyomi_surfaceContainerLowest">#FFFFFF</color>
+    <color name="tachiyomi_surfaceContainerLow">#F8F7FB</color>
+    <color name="tachiyomi_surfaceContainer">#F0EDF5</color>
+    <color name="tachiyomi_surfaceContainerHigh">#EDE9F3</color>
+    <color name="tachiyomi_surfaceContainerHighest">#E7E4ED</color>
+</resources>

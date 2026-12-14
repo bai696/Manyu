@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Original Manyu open-book/island mark; not an upstream Mihon trademark. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF" android:pathData="M29,33Q41,29 52,36L52,70Q41,63 29,67ZM56,36Q67,29 79,33L79,67Q67,63 56,70Z"/>
+    <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="3" android:strokeLineCap="round" android:pathData="M30,77Q42,72 54,77Q66,82 78,77"/>
+</vector>

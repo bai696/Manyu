@@ -1,0 +1,182 @@
+package eu.kanade.tachiyomi.ui.browse.source.globalsearch
+
+import eu.kanade.tachiyomi.source.Source
+import eu.kanade.tachiyomi.ui.work.ManyuWork
+import eu.kanade.tachiyomi.ui.work.WorkVariant
+import eu.kanade.tachiyomi.ui.work.chapterCountKey
+import eu.kanade.tachiyomi.ui.work.groupWorks
+import eu.kanade.tachiyomi.ui.work.hasHanTitle
+import eu.kanade.tachiyomi.ui.work.isChinese
+import eu.kanade.tachiyomi.ui.work.readingPriority
+import eu.kanade.tachiyomi.ui.work.isOrderedSubsequence
+import eu.kanade.tachiyomi.ui.work.matchSpan
+import eu.kanade.tachiyomi.ui.work.normalizedTitle
+import eu.kanade.tachiyomi.ui.work.normalizedWords
+import eu.kanade.tachiyomi.ui.work.titleKey
+import eu.kanade.tachiyomi.ui.work.rankingAliases
+import tachiyomi.domain.manga.model.Manga
+
+internal data class ManyuSearchHit(val source: Source, val manga: Manga) {
+    fun asVariant() = WorkVariant(source.id, source.name, source.lang, manga)
+}
+
+internal data class SearchWork(val work: ManyuWork, val relevance: Int)
+
+internal fun rankSearchWorks(query: String, variants: List<WorkVariant>, aliases: List<String> = emptyList()): List<SearchWork> {
+    val exact = (aliases + query).mapTo(hashSetOf(), ::titleKey)
+    val normalized = normalizedTitle(query)
+    val relatedAliases = (rankingAliases(query) + aliases.map(::normalizedWords)).filter(String::isNotBlank).distinct()
+    val terms = normalizedWords(query).split(' ').filter { it.isNotEmpty() }
+    // The ordered-subsequence rule is for unspaced CJK queries only: applied to Latin it makes
+    // "man" match "Batman" (m-a-n in order) and drags unrelated titles into 相关作品.
+    val subsequenceQuery = normalized.any { it.code >= 128 }
+    // A Chinese query must not treat a Latin/Hangul alias as an exact title match:
+    // "一人之下" and "The Outcast" are the same work, not the same edition.
+    val hanQuery = query.hasHanTitle()
+    fun relevance(title: String): Int {
+        val key = normalizedTitle(title)
+        val words = normalizedWords(title)
+        return when {
+            normalized.isEmpty() -> 4
+            titleKey(title) in exact -> if (hanQuery && !title.hasHanTitle()) 1 else 0
+            relatedAliases.any { startsWithWord(words, it) } -> 1
+            relatedAliases.any { containsTerm(it, words, key) } -> 2
+            terms.isNotEmpty() && terms.all { containsTerm(it, words, key) } -> 3
+            // CJK 查询没有空格，"转生成史莱姆" 无法整体命中 "关于我转生后成为史莱姆的那件事"；
+            // 允许字符按序出现（中间可夹字），否则这类查询会整批掉进"其他结果"。
+            normalized.length >= 3 && subsequenceQuery && isOrderedSubsequence(normalizedTitle(query), key) -> 3
+            else -> 4
+        }
+    }
+
+    // Score once per title: the comparator used to re-normalise on every comparison.
+    data class Scored(
+        val variant: WorkVariant,
+        val relevance: Int,
+        val key: String,
+        val span: Int,
+    )
+    val queryKey = normalized
+    val chineseQuery = query.hasHanTitle()
+    val scored = variants.map {
+        val titleKey = normalizedTitle(it.manga.title)
+        val relevance = relevance(it.manga.title)
+        Scored(
+            it,
+            relevance,
+            titleKey,
+            if (relevance == 3) matchSpan(queryKey, titleKey) else 0,
+        )
+    }
+    val sorted = scored.sortedWith(
+        compareBy<Scored>(
+            { it.relevance },
+            { it.span },
+            { if (chineseQuery) it.variant.readingPriority() else 0 },
+            { chineseQuery && it.key != queryKey },
+            { chineseQuery && !it.variant.manga.title.hasHanTitle() },
+            { it.key },
+            { it.variant.sourceId },
+            { it.variant.manga.url },
+            { it.variant.manga.id },
+        ),
+    ).map { it.variant }
+    return groupWorks(sorted, exact)
+        .map { SearchWork(it, relevance(it.representative.manga.title)) }
+        .sortedBy { it.relevance }
+}
+
+/** A missing entry means unknown, even if other editions of this work returned zero. */
+internal fun SearchWork.catalogCount(counts: Map<String, Int>): Int? {
+    val known = work.variants.mapNotNull { counts[it.chapterCountKey] }
+    return known.maxOrNull()?.takeIf { it > 0 || known.size == work.variants.size }
+}
+
+// An empty or unchecked Chinese edition cannot promote an English-only result.
+private fun SearchWork.availablePriority(counts: Map<String, Int>): Int? = work.variants
+    .filter { (counts[it.chapterCountKey] ?: 0) > 0 }.minOfOrNull { it.readingPriority() }
+
+internal fun orderWorksByChapters(works: List<SearchWork>, counts: Map<String, Int>): List<SearchWork> {
+    if (counts.isEmpty()) return works
+    return works.map { it to it.catalogCount(counts) }
+        .filterNot { it.second == 0 }
+        .sortedWith(
+            compareBy<Pair<SearchWork, Int?>> { it.first.relevance }
+                .thenBy { it.first.availablePriority(counts) ?: Int.MAX_VALUE }
+                .thenByDescending { it.second },
+        )
+        .map { it.first }
+}
+
+private fun ManyuWork.hasConfirmedChineseEdition(counts: Map<String, Int>): Boolean =
+    variants.any { it.isChinese() && (counts[it.chapterCountKey] ?: 0) > 0 }
+
+internal data class CatalogRows(
+    val best: List<ManyuWork>,
+    val related: List<ManyuWork>,
+    val pending: List<ManyuWork>,
+    val other: List<ManyuWork>,
+)
+
+internal fun catalogRows(
+    works: List<SearchWork>,
+    counts: Map<String, Int>,
+    chineseQuery: Boolean = false,
+): CatalogRows {
+    val ordered = orderWorksByChapters(works, counts)
+    val (relevant, other) = ordered.partition { it.relevance <= 3 }
+    val (available, pending) = relevant.partition { it.catalogCount(counts) != null }
+    // "最符合" for a Chinese query must be a Chinese edition with confirmed chapters;
+    // an English release of the same work belongs under 相关作品.
+    val (best, related) = available.partition {
+        it.relevance == 0 && (!chineseQuery || it.work.hasConfirmedChineseEdition(counts))
+    }
+    return CatalogRows(best.map { it.work }, related.map { it.work }, pending.map { it.work }, other.map { it.work })
+}
+
+// Check one edition per card before spending the rest of the budget on alternatives.
+// Reserve slots for late arrivals. Each confirmed empty result can fund one replacement.
+internal fun chapterProbeTargets(
+    hits: List<SearchWork>,
+    attempted: Set<String>,
+    counts: Map<String, Int>,
+    settled: Boolean,
+): List<WorkVariant> {
+    val limit = if (settled) 6 + counts.values.count { it == 0 }.coerceAtMost(4) else 3
+    if (attempted.size >= limit) return emptyList()
+    val candidates = hits.filter { it.relevance <= 3 }.map { hit ->
+        // A faster foreign catalog must not suppress a later Chinese edition.
+        val best = hit.availablePriority(counts) ?: Int.MAX_VALUE
+        hit.work.variants.filter { it.readingPriority() < best && it.chapterCountKey !in counts }
+            .sortedBy { it.readingPriority() }
+    }
+    return (0..2).asSequence().flatMap { index -> candidates.asSequence().mapNotNull { it.getOrNull(index) } }
+        .filter { it.chapterCountKey !in attempted && it.chapterCountKey !in counts }
+        .distinctBy { it.chapterCountKey }.take(limit - attempted.size).toList()
+}
+
+private val termRegexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+
+/** Prefix match that stops at a word boundary, so "man" does not match "manager". */
+private fun startsWithWord(words: String, alias: String): Boolean =
+    words.startsWith(alias) && (words.length == alias.length || words[alias.length] == ' ' || alias.last().code >= 128)
+
+/**
+ * Latin terms must match a whole word: the old plain `in` check made "man" hit "Batman"
+ * and pushed unrelated titles into 相关作品. CJK has no word separators, so it stays a
+ * substring match on the compact title.
+ */
+private fun containsTerm(term: String, words: String, compact: String): Boolean {
+    if (term.isBlank()) return true
+    if (term.any { it.code >= 128 }) return term.replace(" ", "") in compact
+    val regex = termRegexCache.getOrPut(term) {
+        Regex("(?<![\\p{L}\\p{N}])" + Regex.escape(term) + "(?![\\p{L}\\p{N}])")
+    }
+    return regex.containsMatchIn(words)
+}
+
+internal fun rankSearchHits(query: String, hits: List<ManyuSearchHit>): List<List<ManyuSearchHit>> {
+    val variants = hits.map(ManyuSearchHit::asVariant)
+    val original = variants.zip(hits).associate { (variant, hit) -> variant.key to hit }
+    return rankSearchWorks(query, variants).map { result -> result.work.variants.map { original.getValue(it.key) } }
+}

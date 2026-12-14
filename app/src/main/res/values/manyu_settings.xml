@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="manyu_settings_reading_appearance">阅读与外观</string>
+    <string name="manyu_settings_manga_sources">漫画与资源</string>
+    <string name="manyu_settings_app_data">应用与数据</string>
+    <string name="manyu_settings_manage_sources">漫画源管理</string>
+</resources>

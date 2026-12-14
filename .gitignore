@@ -1,0 +1,51 @@
+# Build files
+.gradle
+.kotlin
+build
+
+# IDE files
+*.iml
+.idea/*
+!.idea/icon.svg
+/captures
+
+# Configuration files
+keystore.properties
+local.properties
+
+# macOS specific files
+.DS_Store
+manyu-signing.properties
+/.manyu-release/
+
+# Local credentials, diagnostics and optional resources
+.env
+.env.*
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+*.dpapi
+*.apk
+*.aab
+*.exe
+*.log
+*.zip
+*.iml
+*.bak
+*.hprof
+*.onnx
+*.so
+*.a
+**/google-services.json
+**/logs/
+**/mock-*/
+**/__pycache__/
+/app/src/main/assets/fonts/
+/app/src/main/assets/manyu-translation/korean/
+/third-party/yakuyomi-engine/inference-core/src/main/cpp/ncnn/
+/preview/
+/reports/
+/outputs/
+/work/

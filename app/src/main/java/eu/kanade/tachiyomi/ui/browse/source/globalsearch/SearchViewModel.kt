@@ -1,0 +1,345 @@
+package eu.kanade.tachiyomi.ui.browse.source.globalsearch
+
+import android.os.SystemClock
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.produceState
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import eu.kanade.domain.source.service.SourcePreferences
+import eu.kanade.tachiyomi.extension.ExtensionManager
+import eu.kanade.tachiyomi.source.Source
+import eu.kanade.tachiyomi.ui.work.hasHanTitle
+import eu.kanade.tachiyomi.ui.work.languagePriority
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import mihon.domain.manga.model.toDomainManga
+import tachiyomi.core.common.preference.toggle
+import tachiyomi.domain.manga.interactor.GetManga
+import tachiyomi.domain.manga.interactor.NetworkToLocalManga
+import tachiyomi.domain.manga.model.Manga
+import tachiyomi.domain.source.service.SourceManager
+import tachiyomi.source.local.isLocal
+
+abstract class SearchViewModel(
+    initialState: State = State(),
+    private val sourcePreferences: SourcePreferences,
+    private val sourceManager: SourceManager,
+    private val extensionManager: ExtensionManager,
+    private val networkToLocalManga: NetworkToLocalManga,
+    private val getManga: GetManga,
+    private val preferences: SourcePreferences,
+    private val workSearch: Boolean = false,
+    private val allowMetadata: () -> Boolean = { false },
+) : ViewModel() {
+
+    val state: StateFlow<State>
+        field = MutableStateFlow<State>(initialState)
+
+    // Subclasses can't touch the backing field (Kotlin forbids a visibility modifier on one),
+    // so state writes from them go through here.
+    protected fun updateState(function: (State) -> State) {
+        state.update(function)
+    }
+
+    private val permits = Semaphore(5)
+    private data class SearchCacheKey(val source: Source, val query: String, val aliases: List<String>)
+    private data class CachedSearch(val result: SearchItemResult.Success, val loadedAt: Long)
+    private val cache = LinkedHashMap<SearchCacheKey, CachedSearch>()
+    private var searchJob: Job? = null
+
+    private val enabledLanguages get() = sourcePreferences.enabledLanguages.get()
+    private val disabledSources get() = sourcePreferences.disabledSources.get()
+    protected val pinnedSources get() = sourcePreferences.pinnedSources.get()
+
+    private var lastQuery: String? = null
+    private var lastSourceFilter: SourceFilter? = null
+
+    protected var extensionFilter: String? = null
+
+    open val sortComparator = { map: Map<Source, SearchItemResult> ->
+        compareBy<Source>(
+            { (map[it] as? SearchItemResult.Success)?.isEmpty ?: true },
+            { "${it.id}" !in pinnedSources },
+            { "${it.name.lowercase()} (${it.lang})" },
+            { it.id },
+        )
+    }
+
+    init {
+        viewModelScope.launch {
+            preferences.globalSearchFilterState.changes().collectLatest { onlyShowHasResults ->
+                state.update { it.copy(onlyShowHasResults = onlyShowHasResults) }
+            }
+        }
+    }
+
+    @Composable
+    fun getManga(initialManga: Manga): androidx.compose.runtime.State<Manga> {
+        return produceState(initialValue = initialManga) {
+            getManga.subscribe(initialManga.url, initialManga.source)
+                .filterNotNull()
+                .collectLatest { manga ->
+                    value = manga
+                }
+        }
+    }
+
+    open suspend fun getEnabledSources(): List<Source> {
+        return sourceManager.getAll()
+            .filter { (it.lang in enabledLanguages || it.isLocal()) && "${it.id}" !in disabledSources }
+            .sortedWith(
+                compareBy(
+                    { "${it.id}" !in pinnedSources },
+                    { "${it.name.lowercase()} (${it.lang})" },
+                ),
+            )
+    }
+
+    private suspend fun getSelectedSources(): List<Source> {
+        val enabledSources = getEnabledSources()
+
+        val filter = extensionFilter
+        if (filter.isNullOrEmpty()) {
+            return enabledSources
+        }
+
+        return extensionManager.getLoadedExtensions()
+            .filter { it.pkgName == filter }
+            .flatMap { it.sources }
+            .filter { it in enabledSources }
+    }
+
+    fun updateSearchQuery(query: String?) {
+        if (state.value.searchQuery == query) return
+        state.update { it.copy(searchQuery = query) }
+        if (workSearch) {
+            searchJob?.cancel()
+            lastQuery = null
+            updateItems(emptyMap(), query?.trim().orEmpty(), preparingSearch = !query.isNullOrBlank())
+            if (!query.isNullOrBlank()) startSearch(debounce = true)
+        }
+    }
+
+    fun setSourceFilter(filter: SourceFilter) {
+        state.update { it.copy(sourceFilter = filter) }
+        search()
+    }
+
+    fun toggleFilterResults() {
+        preferences.globalSearchFilterState.toggle()
+    }
+
+    fun search() = startSearch(debounce = false)
+
+    private fun startSearch(debounce: Boolean) {
+        val query = state.value.searchQuery?.trim().orEmpty()
+        val sourceFilter = state.value.sourceFilter
+        if (query.isBlank()) return
+
+        val sameQuery = lastQuery == query
+        if (!workSearch && sameQuery && lastSourceFilter == sourceFilter) return
+        lastQuery = query
+        lastSourceFilter = sourceFilter
+        searchJob?.cancel()
+        if (workSearch) state.update { it.copy(preparingSearch = true) }
+
+        searchJob = viewModelScope.launch {
+            if (debounce) delay(400)
+            val sources = try {
+                withContext(Dispatchers.IO) {
+                    val enabled = getSelectedSources()
+                    if (workSearch && extensionFilter == null && query.hasHanTitle()) {
+                        enabled.sortedBy { languagePriority(it.lang) }
+                    } else {
+                        enabled
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                updateItems(emptyMap(), query)
+                return@launch
+            }
+            val names = if (workSearch && extensionFilter == null && sources.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    SearchMetadata.resolve(query, !debounce && allowMetadata() && sources.any { !it.isLocal() })
+                }
+            } else {
+                emptyList()
+            }
+            val budget = SearchBudget(if (query.length == 1) 2 else 8)
+            val now = SystemClock.elapsedRealtime()
+            val existing = state.value.items
+            val items = sources.associateWith { source ->
+                if (workSearch) {
+                    cache[SearchCacheKey(source, query, names)]?.takeIf {
+                        canReuseSearch(now - it.loadedAt, it.result.isEmpty, debounce)
+                    }?.result
+                        ?: SearchItemResult.Loading
+                } else {
+                    existing[source].takeIf { sameQuery } ?: SearchItemResult.Loading
+                }
+            }
+            updateItems(items, query, aliases = names, recheck = workSearch && !debounce && sameQuery)
+            supervisorScope {
+                // Build the queue from the language-prioritized list, not the UI's sorted map.
+                sources.filter { items[it] == SearchItemResult.Loading }.map { source ->
+                    async {
+                        val result = fetchSearchResult(source, query, names, budget)
+                        if (workSearch && result is SearchItemResult.Success && !result.incomplete) {
+                            val key = SearchCacheKey(source, query, names)
+                            cache.remove(key)
+                            cache[key] = CachedSearch(result, SystemClock.elapsedRealtime())
+                            if (cache.size > 96) cache.remove(cache.keys.first())
+                        }
+                        updateItem(source, result)
+                    }
+                }.awaitAll()
+            }
+        }
+    }
+
+    private suspend fun fetchSearchResult(
+        source: Source,
+        query: String,
+        names: List<String>,
+        budget: SearchBudget,
+    ): SearchItemResult = permits.withPermit {
+        try {
+            withContext(Dispatchers.IO) {
+                if (!workSearch) {
+                    val page = source.getSearchManga(1, query, source.getFilterList())
+                    val distinct = page.mangas.distinctBy { it.url }.map { it.toDomainManga(source.id) }
+                    return@withContext SearchItemResult.Success(networkToLocalManga(distinct))
+                }
+                val expand = !source.isLocal() && extensionFilter == null
+                val primary = if (expand) preferredQuery(query, source.lang, names) else query
+                val fallback = if (expand) fallbackQuery(query, primary, source.lang, names) else query
+                val preferHan = expand && languagePriority(source.lang) <= 2 && primary.hasHanTitle()
+                val hits = collectSearchPages(query, primary, names, budget, fallback, preferHan) { text, page ->
+                    source.getSearchManga(page, text, source.getFilterList())
+                }
+                if (hits.incomplete && hits.titles.isEmpty()) {
+                    SearchItemResult.Error(IllegalStateException("搜索未完成"))
+                } else {
+                    SearchItemResult.Success(
+                        networkToLocalManga(hits.titles.map { it.toDomainManga(source.id) }),
+                        incomplete = hits.incomplete,
+                    )
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            SearchItemResult.Error(e)
+        } catch (e: LinkageError) {
+            SearchItemResult.Error(e)
+        }
+    }
+
+    private fun updateItems(
+        items: Map<Source, SearchItemResult>,
+        query: String,
+        preparingSearch: Boolean = false,
+        aliases: List<String> = emptyList(),
+        recheck: Boolean = false,
+    ) {
+        state.update {
+            it.copy(
+                submittedQuery = query,
+                checkRound = if (recheck) it.checkRound + 1 else it.checkRound,
+                searchAliases = aliases,
+                preparingSearch = preparingSearch,
+                items = items
+                    .toSortedMap(sortComparator(items)),
+            )
+        }
+    }
+
+    private fun updateItem(source: Source, result: SearchItemResult) {
+        state.update { currentState ->
+            val newItems = currentState.items + (source to result)
+            currentState.copy(
+                items = newItems.toSortedMap(sortComparator(newItems)),
+            )
+        }
+    }
+
+    fun setMigrateDialog(currentId: Long, target: Manga) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = getManga.await(currentId) ?: return@launch
+            state.update { it.copy(dialog = Dialog.Migrate(target, current)) }
+        }
+    }
+
+    fun clearDialog() {
+        state.update { it.copy(dialog = null) }
+    }
+
+    @Immutable
+    data class State(
+        val from: Manga? = null,
+        val searchQuery: String? = null,
+        val submittedQuery: String = "",
+        val checkRound: Int = 0,
+        val searchAliases: List<String> = emptyList(),
+        val sourceFilter: SourceFilter = SourceFilter.PinnedOnly,
+        val onlyShowHasResults: Boolean = false,
+        val items: Map<Source, SearchItemResult> = mapOf(),
+        val dialog: Dialog? = null,
+        val recentSearches: List<String> = emptyList(),
+        val preparingSearch: Boolean = false,
+    ) {
+        val progress: Int = items.count { it.value !is SearchItemResult.Loading }
+        val total: Int = items.size
+        val filteredItems = items.filter { (_, result) -> result.isVisible(onlyShowHasResults) }
+    }
+
+    sealed interface Dialog {
+        data class Migrate(val target: Manga, val current: Manga) : Dialog
+    }
+}
+
+// A deliberate resubmission can follow a login or a change in catalog availability.
+internal fun canReuseSearch(ageMs: Long, empty: Boolean, debounce: Boolean): Boolean =
+    ageMs in 0L until 120_000L && (!empty || debounce)
+
+enum class SourceFilter {
+    All,
+    PinnedOnly,
+}
+
+sealed interface SearchItemResult {
+    data object Loading : SearchItemResult
+
+    data class Error(
+        val throwable: Throwable,
+    ) : SearchItemResult
+
+    data class Success(
+        val result: List<Manga>,
+        val incomplete: Boolean = false,
+    ) : SearchItemResult {
+        val isEmpty: Boolean
+            get() = result.isEmpty()
+    }
+
+    fun isVisible(onlyShowHasResults: Boolean): Boolean {
+        return !onlyShowHasResults || (this is Success && !this.isEmpty)
+    }
+}
