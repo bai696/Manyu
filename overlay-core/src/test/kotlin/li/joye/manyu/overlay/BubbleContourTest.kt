@@ -59,4 +59,27 @@ class BubbleContourTest {
         val glyphs = card.lines.single().glyphs
         assertTrue(glyphs.zipWithNext().all { (a,b) -> a.baseline < b.baseline })
     }
+
+    @Test fun wideWhiteBubbleErasesTrailingEdgeColumnInsideContour() {
+        // Strictly enclosed white bubble spans x=80..245 (1.375x source width), source ends at x=215
+        val contour = BubbleContour(90, List(140) { 80..245 })
+        val wide = OverlayRegion(
+            0, emptyList(), "h", 0f, 155f, 160f, 120f, 100f,
+            target = "以这个时代的网络水平很难探测到",
+            fillColor = -1,
+            contour = contour,
+        )
+        val card = engine.plan(720, 900, listOf(wide)).cards.single()
+        assertTrue(card.strips.isNotEmpty())
+        val maxRight = card.strips.maxOf { it.right }
+        // Covers past source.right (215) + old 12px limit (227) without leaking outside closed contour
+        assertTrue(maxRight > 230f, "expected wider erasure inside closed white contour, got $maxRight")
+        assertTrue(maxRight <= 244f, "must stay strictly inside contour border")
+
+        // Open/leaked white background (wide contour > 1.55x source, still < 6x area) stays clamped to source + 12px
+        val openBg = BubbleContour(60, List(200) { 40..280 })
+        val openCard = engine.plan(720, 900, listOf(wide.copy(contour = openBg))).cards.single()
+        assertTrue(openCard.strips.isNotEmpty())
+        assertTrue(openCard.strips.maxOf { it.right } <= 228f, "open background must not paint far past source")
+    }
 }

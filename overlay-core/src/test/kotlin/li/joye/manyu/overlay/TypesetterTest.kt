@@ -278,4 +278,50 @@ class TypesetterTest {
         val lineCenterX = (firstLine.first().x + firstLine.last().x + firstLine.last().advance) / 2f
         assertEquals(source.centerX, lineCenterX, 0.5f)
     }
+
+    @Test
+    fun tightlyPackedSmallBubblesShrinkInPlaceWithoutOverflowPanel() {
+        val style = OverlayStyle(paddingRatio = 0.18f, minFontScale = 0.48f, horizontalLineFactor = 1.18f)
+        val engine = Typesetter(fonts, style)
+        val plan = engine.plan(
+            720,
+            1200,
+            listOf(
+                region(0, 260f, 300f, 340f, 420f, "那要怎么回到未来"),
+                region(1, 185f, 320f, 252f, 410f, "该怎么办才好"),
+                region(2, 195f, 422f, 258f, 495f, "都说了啊"),
+            ),
+        )
+        assertEquals(3, plan.cards.size, "all tightly packed bubbles should fit as cards without overflow")
+        assertTrue(plan.overflow.isEmpty(), "must not fall back to bottom overflow panel")
+        assertTrue(plan.markers.isEmpty(), "must not emit numbered orange markers")
+        // Verify no placed card overlaps another placed card
+        for (i in plan.cards.indices) {
+            for (j in i + 1 until plan.cards.size) {
+                assertFalse(
+                    plan.cards[i].background.intersects(plan.cards[j].background),
+                    "cards $i and $j must not overlap",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun slightlyGrazedSmallBubbleTrimsEdgeInsteadOfOverflowPanel() {
+        val style = OverlayStyle(paddingRatio = 0.18f, minFontScale = 0.48f, horizontalLineFactor = 1.18f)
+        val engine = Typesetter(fonts, style)
+        // Bottom edge of box 0 grazes top 4px of narrow small box 1
+        val plan = engine.plan(
+            720,
+            1200,
+            listOf(
+                region(0, 240f, 300f, 350f, 410f, "那要怎么回到未来"),
+                region(1, 255f, 406f, 292f, 476f, "都说了啊"),
+            ),
+        )
+        assertEquals(2, plan.cards.size)
+        assertTrue(plan.overflow.isEmpty(), "must not emit bottom overflow panel")
+        assertTrue(plan.markers.isEmpty(), "must not emit orange badge")
+        assertFalse(plan.cards[0].background.intersects(plan.cards[1].background))
+    }
 }

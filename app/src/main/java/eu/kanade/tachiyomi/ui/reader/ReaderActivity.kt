@@ -490,19 +490,24 @@ class ReaderActivity : BaseActivity() {
         val layer = androidx.compose.runtime.key(activePage) {
             activePage?.visionLayer?.collectAsState()?.value
         }
+        val translationLabel = when {
+            layer?.showing == true -> "显示原文"
+            layer?.original == true || layer?.plan != null -> "恢复译文"
+            else -> "AI 翻译"
+        }
         ReaderAppBars(
-            translationEnabled = layer?.showing == true,
+            translationLabel = translationLabel,
             autoStatus = autoGpt.status.collectAsState().value,
             gptProgress = autoGpt.progress.collectAsState().value,
             onConfigureAuto = { autoGpt.configure() },
             onToggleTranslation = {
                 val current = viewModel.state.value
-                val page = current.currentChapter?.pages?.getOrNull(current.currentPage - 1)
-                when {
-                    page == null -> toast("请等待页面加载")
-                    page.visionLayer.value.showing -> VisionPage.showOriginal(this@ReaderActivity, page)
-                    page.visionLayer.value.plan != null -> VisionPage.resumeTranslation(this@ReaderActivity, page)
-                    else -> VisionPage.show(this@ReaderActivity, page, quick = true)
+                val chapter = current.currentChapter
+                val page = chapter?.pages?.getOrNull(current.currentPage - 1)
+                if (chapter == null || page == null) {
+                    toast("请等待页面加载")
+                } else {
+                    VisionPage.toggleChapterFromBar(this@ReaderActivity, chapter, page)
                 }
             },
             visible = state.menuVisible,

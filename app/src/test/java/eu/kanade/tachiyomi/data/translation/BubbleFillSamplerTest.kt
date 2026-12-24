@@ -69,6 +69,25 @@ class BubbleFillSamplerTest {
     }
 
     @Test
+    fun `white narration box over gray screentone stays paper white instead of gray`() {
+        val paper = BubbleFillSampler.rgb(252, 252, 252)
+        val screentoneGray = BubbleFillSampler.rgb(150, 150, 150)
+        val aaGray = BubbleFillSampler.rgb(95, 95, 95)
+        val blackInk = BubbleFillSampler.rgb(15, 15, 15)
+        val samples = List(8) { paper } + List(8) { screentoneGray } + List(2) { aaGray } + List(6) { blackInk }
+
+        val fill = BubbleFillSampler.pick(samples)
+        assertEquals(paper, fill)
+        assertTrue(!needsWhiteInk(fill))
+
+        // Narrow dense white box on gray screentone where only ~27% of bright pixels are white
+        val narrowSamples = List(7) { paper } + List(16) { screentoneGray } + List(3) { aaGray } + List(10) { blackInk }
+        val narrowFill = BubbleFillSampler.pick(narrowSamples)
+        assertEquals(paper, narrowFill)
+        assertTrue(!needsWhiteInk(narrowFill))
+    }
+
+    @Test
     fun `too few samples still returns zero fallback`() {
         val darkBg = BubbleFillSampler.rgb(15, 15, 15)
         assertEquals(0, BubbleFillSampler.pick(emptyList()))

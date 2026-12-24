@@ -512,17 +512,16 @@ class DirectVisionValidatorTest {
     }
 
     @Test
-    fun `visionOverlayStyle restores default paddingRatio only for direct mode`() {
+    fun `visionOverlayStyle uses tight direct padding and adaptive minFontScale`() {
         val defaultStyle = ManyuTranslation.visionOverlayStyle()
         val pcStyle = ManyuTranslation.visionOverlayStyle(direct = false)
         val directStyle = ManyuTranslation.visionOverlayStyle(direct = true)
 
-        assertEquals(0.26f, defaultStyle.paddingRatio)
-        assertEquals(0.26f, pcStyle.paddingRatio)
-        assertEquals(0.35f, directStyle.paddingRatio)
-        assertEquals(li.joye.manyu.overlay.OverlayStyle().paddingRatio, directStyle.paddingRatio)
-        assertEquals(0.74f, pcStyle.minFontScale)
-        assertEquals(0.74f, directStyle.minFontScale)
+        assertEquals(0.24f, defaultStyle.paddingRatio)
+        assertEquals(0.24f, pcStyle.paddingRatio)
+        assertEquals(0.18f, directStyle.paddingRatio)
+        assertEquals(0.48f, pcStyle.minFontScale)
+        assertEquals(0.48f, directStyle.minFontScale)
         assertEquals(1.18f, pcStyle.horizontalLineFactor)
         assertEquals(1.18f, directStyle.horizontalLineFactor)
     }

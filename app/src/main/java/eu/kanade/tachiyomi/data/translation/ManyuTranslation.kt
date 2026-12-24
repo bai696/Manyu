@@ -752,12 +752,12 @@ internal class ManyuTranslation(
         val y0 = region.y0.toInt()
         val y1 = region.y1.toInt()
         if (bitmap.width <= 0 || bitmap.height <= 0 || x1 - x0 < 6 || y1 - y0 < 6) return 0
-        val samples = ArrayList<Int>(24)
-        // Sample the perimeter and the interior; text strokes can dominate the central pixels.
-        val grid = intArrayOf(6, 25, 50, 75, 94)
+        val samples = ArrayList<Int>(36)
+        // Sample safely inside the box (12%..88%) so outside gray screentone or box borders
+        // do not bias white narration boxes into murky gray cards.
+        val grid = intArrayOf(12, 27, 42, 58, 73, 88)
         for (fy in grid) {
             for (fx in grid) {
-                if (fx == 50 && fy == 50) continue
                 val x = (x0 + (x1 - x0) * fx / 100).coerceIn(0, bitmap.width - 1)
                 val y = (y0 + (y1 - y0) * fy / 100).coerceIn(0, bitmap.height - 1)
                 samples += bitmap.getPixel(x, y)
@@ -874,8 +874,8 @@ internal class ManyuTranslation(
             }
             return li.joye.manyu.overlay.OverlayStyle(
                 minFontPx = minFontPx,
-                paddingRatio = if (direct) 0.35f else 0.26f,
-                minFontScale = 0.74f,
+                paddingRatio = if (direct) 0.18f else 0.24f,
+                minFontScale = 0.48f,
                 horizontalLineFactor = 1.18f,
             )
         }
@@ -912,6 +912,12 @@ internal object BubbleFillSampler {
         }
 
         if (bright.size >= MIN_SAMPLES) {
+            // White narration boxes over gray screentone can have mixed edge gray + pure white
+            // interior pixels; if >=25% of bright samples are crisp paper white, keep paper white.
+            if (paper.size >= 5 && paper.size * 4 >= bright.size) {
+                val sorted = paper.sortedBy { red(it) + green(it) + blue(it) }
+                return opaqueRgb(sorted[sorted.size / 2])
+            }
             return medianRgb(bright)
         }
 

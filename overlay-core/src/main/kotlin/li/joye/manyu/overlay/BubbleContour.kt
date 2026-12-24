@@ -16,12 +16,26 @@ data class BubbleContour(val top: Int, val rows: List<IntRange>) {
         return if (l < r) Box(l.toFloat(), y0.toFloat(), r.toFloat(), y1.toFloat()) else null
     }
 
-    fun coverage(source: Box, pageWidth: Int, pageHeight: Int): List<Box>? {
+    fun coverage(
+        source: Box,
+        pageWidth: Int,
+        pageHeight: Int,
+        padXRatio: Float = 0.065f,
+        padYRatio: Float = 0.065f,
+        maxPadX: Float = 12f,
+        maxPadY: Float = 12f,
+    ): List<Box>? {
         if (rows.size !in 12..4096 || top < 0 || top + rows.size > pageHeight) return null
         val area = rows.sumOf { it.last + 1 - it.first }
         if (area.toFloat() !in source.area * 0.96f..source.area * 6f) return null
-        val pad = (min(source.width, source.height) * 0.065f).coerceIn(3f, 12f)
-        val target = source.expandClamped(pad, pageWidth, pageHeight)
+        val padX = (source.width * padXRatio).coerceIn(3f, maxPadX)
+        val padY = (source.height * padYRatio).coerceIn(3f, maxPadY)
+        val target = Box(
+            max(0f, source.left - padX),
+            max(0f, source.top - padY),
+            min(pageWidth.toFloat(), source.right + padX),
+            min(pageHeight.toFloat(), source.bottom + padY),
+        )
         val strips = ArrayList<Box>()
         var covered = 0f
         for (y in floor(target.top).toInt() until ceil(target.bottom).toInt()) {

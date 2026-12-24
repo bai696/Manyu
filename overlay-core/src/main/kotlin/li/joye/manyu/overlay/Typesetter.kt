@@ -72,19 +72,31 @@ class Typesetter(
 
             var placed: CardPlan? = null
             var failure = "no-fit"
-            // Font may shrink to 80% of the page-tier size; beyond that the text spills
-            // outside its box instead of being moved to a badge.
-            val attempts = floatArrayOf(1f, 0.95f, 0.9f, 0.85f, 0.8f)
-            attempts@ for (attempt in attempts) {
-            for (candidate in candidates) {
+            // Shrink smoothly down to style.minFontScale before spilling outside the box.
+            // Prefer staying inside source down to 75% size before expanding/shifting into art.
+            val attempts = fontScales(style.minFontScale)
+            val passList = buildList {
+                val stayInSource = attempts.filter { it >= 0.75f }
+                for (scale in stayInSource) add(scale to listOf(source))
+                for (scale in attempts) add(scale to candidates)
+            }
+            attempts@ for ((attempt, boxList) in passList) {
+            for (candidate in boxList) {
                 if (!candidate.isInside(pageWidth, pageHeight)) continue
                 val fitted = fit(layoutRegion, candidate, baseSize * attempt)
                 if (fitted == null) continue
                 val (size, lines) = fitted
                 val pad = min(size * style.paddingRatio, min(candidate.width, candidate.height) * 0.45f)
                 var card = candidate.expandClamped(pad, pageWidth, pageHeight)
-                // Padding is decoration: drop it before giving up on this candidate.
-                if (cardCollides(card, placedCards, placedSources)) card = candidate
+                // Padding is decoration: shrink or drop it before invading another region or colliding.
+                if (cardCollides(card, placedCards, placedSources) || card.intersectsAny(otherSources)) {
+                    val half = candidate.expandClamped(pad * 0.45f, pageWidth, pageHeight)
+                    card = if (!cardCollides(half, placedCards, placedSources) && !half.intersectsAny(otherSources)) {
+                        half
+                    } else {
+                        candidate
+                    }
+                }
                 if (region.contour != null && card.intersectsAny(otherSources)) continue
                 if (cardCollides(card, placedCards, placedSources)) {
                     failure = "collision"
@@ -96,7 +108,7 @@ class Typesetter(
                     background = card,
                     rotationDeg = if (region.rotated) region.angle else 0f,
                     cornerRadiusDp = style.cornerRadiusDp,
-                    cornerRadiusPx = minOf(card.width, card.height) * 0.32f,
+                    cornerRadiusPx = minOf(minOf(card.width, card.height) * 0.24f, size * 0.7f),
                     alpha = style.cardAlpha,
                     fillColor = region.fillColor,
                     fontSize = size,
@@ -108,8 +120,18 @@ class Typesetter(
             }
 
             if (placed == null) {
-                // Last resort: keep the text on its own box and let it spill over the edge.
-                placed = overflowCard(layoutRegion, source, baseSize, pageWidth, pageHeight, placedCards, placedSources)
+                // Last resort: keep the text on its own box and let it spill over the edge,
+                // or shrink in-place inside source when neighbors block expansion.
+                placed = overflowCard(
+                    layoutRegion,
+                    source,
+                    baseSize,
+                    pageWidth,
+                    pageHeight,
+                    otherSources,
+                    placedCards,
+                    placedSources,
+                )
             }
 
             if (placed != null) {
@@ -146,7 +168,28 @@ class Typesetter(
     ): CardPlan? {
         val text = region.target.trim().replace('\n',' ')
         if (region.rotated || text.length !in 1..90) return null
-        val strips = mask.coverage(source,w,h) ?: return null
+        // Only expand erasure slightly beyond source when the contour is genuinely compact/closed
+        // around source. Open/frameless white backgrounds flood around panel borders and bubble
+        // lines, so their 1D row spans must stay tightly clamped to source (+6.5%, max 12px).
+        val contourArea = mask.rows.sumOf { it.last + 1 - it.first }.toFloat()
+        val contourMinX = mask.rows.minOfOrNull { it.first } ?: 0
+        val contourMaxX = mask.rows.maxOfOrNull { it.last + 1 } ?: 0
+        val contourW = (contourMaxX - contourMinX).toFloat()
+        val contourH = mask.rows.size.toFloat()
+        val strictlyEnclosed = contourArea <= source.area * 2.6f &&
+            contourW <= source.width * 1.55f &&
+            contourH <= source.height * 1.55f
+        val extraStrips = if (strictlyEnclosed) {
+            mask.coverage(source, w, h, padXRatio = 0.16f, padYRatio = 0.08f, maxPadX = 28f, maxPadY = 14f)
+        } else {
+            null
+        }
+        val extraBg = extraStrips?.reduce { a, b -> a.union(b) }
+        val strips = if (extraStrips != null && extraBg != null && !extraBg.intersectsAny(others) && !extraBg.intersectsAny(placed)) {
+            extraStrips
+        } else {
+            mask.coverage(source, w, h) ?: return null
+        }
         val bg = strips.reduce { a,b -> a.union(b) }
         val space = source.expandClamped(min(source.width,source.height)*0.24f,w,h)
         fun band(top: Float, bottom: Float): Box? {
@@ -166,8 +209,10 @@ class Typesetter(
             return CardPlan(region.index,box,bounds,0f,0f,0f,style.cardAlpha,region.fillColor,size,lines,strips)
         }
         var best: CardPlan? = null
-        for (i in 0..10) {
-            val size = max(style.minGlyphPx,base*(1f-i*0.05f))
+        val bubbleMinScale = min(0.50f, style.minFontScale).coerceAtLeast(0.45f)
+        val scales = fontScales(bubbleMinScale)
+        for (scale in scales) {
+            val size = max(style.minGlyphPx, base * scale)
             val lh = max(size*style.horizontalLineFactor, fonts.descent(size)-fonts.ascent(size))
             if (source.height > source.width*1.85f && text.all { it.code >= 0x3000 || it in "！？…、" }) {
                 // Use only the occupied height. The tips of an oval can be much narrower.
@@ -222,10 +267,23 @@ class Typesetter(
         number = number,
     )
 
+    private fun fontScales(minScale: Float): FloatArray {
+        val floor = minScale.coerceIn(0.45f, 1f)
+        val out = ArrayList<Float>(14)
+        var s = 1f
+        while (s > floor + 0.005f) {
+            out.add(s)
+            s -= 0.05f
+        }
+        out.add(floor)
+        return out.toFloatArray()
+    }
+
     /**
      * Place the text where it belongs even when it cannot fit: the box grows with the
-     * text (up to 1.5x, then 1.6x) and the font drops to 80%/70%/65%. This is why the
-     * reader no longer needs numbered badges for ordinary pages.
+     * text (up to 1.5x..2.0x) without invading neighboring regions; if neighbors block
+     * expansion, shrink in-place down to 45% inside source so small bubbles stay readable
+     * without falling back to numbered badges and the bottom overflow panel.
      */
     private fun overflowCard(
         region: OverlayRegion,
@@ -233,6 +291,7 @@ class Typesetter(
         baseSize: Float,
         pageWidth: Int,
         pageHeight: Int,
+        otherSources: List<Box>,
         placedCards: List<Box>,
         placedSources: List<Box>,
     ): CardPlan? {
@@ -246,6 +305,7 @@ class Typesetter(
             val expanded = Box(source.left - growW, source.top - growH, source.right + growW, source.bottom + growH)
             val box = expanded.expandClamped(0f, pageWidth, pageHeight)
             if (cardCollides(box, placedCards, placedSources)) continue
+            if (otherSources.any { !source.intersects(it) && box.intersects(it) }) continue
             val clamped = box != expanded
             val textBox: Box
             val lines = if (!clamped) {
@@ -270,14 +330,71 @@ class Typesetter(
                 background = box,
                 rotationDeg = if (region.rotated) region.angle else 0f,
                 cornerRadiusDp = style.cornerRadiusDp,
-                cornerRadiusPx = minOf(box.width, box.height) * 0.32f,
+                cornerRadiusPx = minOf(minOf(box.width, box.height) * 0.24f, size * 0.7f),
                 alpha = style.cardAlpha,
                 fillColor = region.fillColor,
                 fontSize = size,
                 lines = lines,
             )
         }
+        // Neighbors blocked expansion: try shrinking in-place inside source (or a lightly
+        // trimmed non-overlapping slice of source when an adjacent box grazes one edge).
+        val inPlaceBox = if (!cardCollides(source, placedCards, placedSources)) {
+            source
+        } else {
+            trimAwayFrom(source, placedCards, placedSources)
+        }
+        if (inPlaceBox != null) {
+            val inPlaceScales = floatArrayOf(0.65f, 0.60f, 0.55f, 0.50f, 0.45f, 0.40f, 0.36f)
+            val orientations = if (region.vertical) booleanArrayOf(true, false) else booleanArrayOf(false, true)
+            for (scale in inPlaceScales) {
+                val size = max(style.minGlyphPx, baseSize * scale)
+                for (useVertical in orientations) {
+                    val lines = if (useVertical) {
+                        fitVertical(text, inPlaceBox, size, 1f)
+                    } else {
+                        fitHorizontal(text, inPlaceBox, size, 1f, forbidClosingLineStart = false)
+                    } ?: continue
+                    return CardPlan(
+                        regionIndex = region.index,
+                        box = inPlaceBox,
+                        background = inPlaceBox,
+                        rotationDeg = if (region.rotated) region.angle else 0f,
+                        cornerRadiusDp = style.cornerRadiusDp,
+                        cornerRadiusPx = minOf(minOf(inPlaceBox.width, inPlaceBox.height) * 0.24f, size * 0.7f),
+                        alpha = style.cardAlpha,
+                        fillColor = region.fillColor,
+                        fontSize = size,
+                        lines = lines,
+                    )
+                }
+            }
+        }
         return null
+    }
+
+    /**
+     * When a neighboring placed card barely grazes one edge of [source], trim that thin
+     * overlapping strip away so the remaining box stays non-overlapping and usable.
+     * Rejects heavily overlapping/duplicate boxes (< 60% remaining area).
+     */
+    private fun trimAwayFrom(source: Box, placedCards: List<Box>, placedSources: List<Box>): Box? {
+        var cur = source
+        val blockers = placedCards + placedSources
+        for (blocker in blockers) {
+            if (!cur.intersects(blocker)) continue
+            val candidates = listOf(
+                Box(cur.left, blocker.bottom + 1f, cur.right, cur.bottom),
+                Box(cur.left, cur.top, cur.right, blocker.top - 1f),
+                Box(blocker.right + 1f, cur.top, cur.right, cur.bottom),
+                Box(cur.left, cur.top, blocker.left - 1f, cur.bottom),
+            ).filter { it.width >= 10f && it.height >= 10f }
+            val best = candidates.maxByOrNull { it.area } ?: return null
+            cur = best
+        }
+        if (cur.area < source.area * 0.6f) return null
+        if (cardCollides(cur, placedCards, placedSources)) return null
+        return cur
     }
 
     private fun cardCollides(card: Box, cards: List<Box>, sources: List<Box>): Boolean =

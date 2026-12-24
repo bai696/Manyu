@@ -47,7 +47,7 @@ private val readerBarsFadeAnimationSpec = tween<Float>(150)
 @Composable
 fun ReaderAppBars(
     visible: Boolean,
-    translationEnabled: Boolean,
+    translationLabel: String,
     onToggleTranslation: () -> Unit,
     autoStatus: String,
     gptProgress: String,
@@ -165,7 +165,7 @@ fun ReaderAppBars(
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     androidx.compose.material3.TextButton(onClick = onClickTopAppBar) { Text("章节目录") }
                     androidx.compose.material3.TextButton(onClick = onToggleTranslation) {
-                        Text(if (translationEnabled) "显示原文" else "GPT 翻译")
+                        Text(translationLabel)
                     }
                     androidx.compose.material3.TextButton(onClick = onConfigureAuto) { Text(autoStatus, maxLines = 1) }
                     Spacer(Modifier.weight(1f))

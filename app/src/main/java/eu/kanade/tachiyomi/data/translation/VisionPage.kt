@@ -869,6 +869,41 @@ internal object VisionPage {
     private data class PageResult(val plan: li.joye.manyu.overlay.DrawPlan, val cached: Boolean,
         val file: String?, val review: Boolean)
 
+    fun toggleChapterFromBar(a: ReaderActivity, chapter: ReaderChapter, page: ReaderPage) {
+        val layer = page.visionLayer.value
+        when {
+            layer.showing -> {
+                showOriginalChapter(a, chapter)
+                Toast.makeText(a, "本章已切换为原文，再点可整章恢复", Toast.LENGTH_SHORT).show()
+            }
+            layer.original || layer.plan != null -> {
+                resumeTranslationChapter(a, chapter)
+                a.lifecycleScope.launch {
+                    if (page.visionLayer.value.plan == null && page.status == Page.State.Ready && page.stream != null) {
+                        restore(a, page)
+                    }
+                    val otherReady = chapter.pages.orEmpty().filter {
+                        it != page &&
+                            it.status == Page.State.Ready &&
+                            it.stream != null &&
+                            it.visionLayer.value.plan == null
+                    }
+                    for (readyPage in otherReady) {
+                        restore(a, readyPage)
+                    }
+                    if (a.isFinishing || a.isDestroyed) return@launch
+                    val anyTranslated = chapter.pages.orEmpty().any { it.visionLayer.value.plan != null }
+                    if (anyTranslated) {
+                        Toast.makeText(a, "本章已恢复译文", Toast.LENGTH_SHORT).show()
+                    } else {
+                        show(a, page, quick = true)
+                    }
+                }
+            }
+            else -> show(a, page, quick = true)
+        }
+    }
+
     fun show(a: ReaderActivity, page: ReaderPage, quick: Boolean = false) {
         a.lifecycleScope.launch {
             restore(a)
