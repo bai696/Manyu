@@ -1,6 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Original Manyu open-book/island mark; not an upstream Mihon trademark. -->
-<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#FFFFFF" android:pathData="M29,33Q41,29 52,36L52,70Q41,63 29,67ZM56,36Q67,29 79,33L79,67Q67,63 56,70Z"/>
-    <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="3" android:strokeLineCap="round" android:pathData="M30,77Q42,72 54,77Q66,82 78,77"/>
+<!-- Original Manyu open-book, wave, speech-bubble & AI sparkle monochrome/splash mark. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left & right open manga pages -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M27,44 Q39,39 52,46 L52,70 Q39,64 27,68 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M56,46 Q69,39 81,44 L81,68 Q69,64 56,70 Z" />
+    <!-- Sleek wave beneath -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M31,77 Q43,72 54,77 Q65,82 77,77" />
+    <!-- Floating comic speech bubble at top-right -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M67,26 C73.5,26 78,29.6 78,34 C78,38.4 73.5,42 67,42 C65.2,42 63.5,41.6 62,40.9 L57.5,43.5 L59.4,39.2 C57.3,37.8 56,36 56,34 C56,29.6 60.5,26 67,26 Z" />
+    <!-- 4-point AI sparkle star -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M83,35 L84.3,38.2 L87.5,39.5 L84.3,40.8 L83,44 L81.7,40.8 L78.5,39.5 L81.7,38.2 Z" />
 </vector>
