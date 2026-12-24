@@ -5,10 +5,23 @@ import java.io.IOException
 internal enum class VisionMode(val id: String) {
     PC_ASSISTANT("pc"),
     DIRECT_API("direct"),
+    OFFLINE_FREE("offline"),
     ;
 
     companion object {
         fun fromId(id: String?): VisionMode = entries.firstOrNull { it.id == id } ?: DIRECT_API
+    }
+}
+
+internal enum class OfflineSourceLang(val id: String, val label: String) {
+    AUTO("auto", "自动识别（日 / 韩 / 英）"),
+    JAPANESE("ja", "日漫（日 → 中）"),
+    KOREAN("ko", "韩漫（韩 → 中）"),
+    ENGLISH("en", "英漫 / 英译韩漫（英 → 中）"),
+    ;
+
+    companion object {
+        fun fromId(id: String?): OfflineSourceLang = entries.firstOrNull { it.id == id } ?: AUTO
     }
 }
 
@@ -61,6 +74,7 @@ internal data class DirectVisionConfig(
 internal sealed interface VisionTarget {
     data class PcAssistant(val host: String, val pin: String) : VisionTarget
     data class DirectApi(val config: DirectVisionConfig) : VisionTarget
+    data class OfflineFree(val sourceLang: OfflineSourceLang = OfflineSourceLang.AUTO) : VisionTarget
 }
 
 internal class DirectVisionException(

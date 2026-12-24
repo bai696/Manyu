@@ -12,6 +12,7 @@ internal object DirectVisionStore {
     private const val KEY_COORD_MODE = "direct_coord_mode"
     private const val KEY_DISABLE_THINKING = "direct_disable_thinking"
     private const val KEY_CONCURRENCY = "direct_concurrency"
+    private const val KEY_OFFLINE_LANG = "offline_source_lang"
 
     private fun prefs(c: Context) =
         c.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -21,6 +22,13 @@ internal object DirectVisionStore {
 
     fun saveMode(c: Context, mode: VisionMode) {
         prefs(c).edit().putString(KEY_MODE, mode.id).apply()
+    }
+
+    fun loadOfflineLang(c: Context): OfflineSourceLang =
+        OfflineSourceLang.fromId(prefs(c).getString(KEY_OFFLINE_LANG, OfflineSourceLang.AUTO.id))
+
+    fun saveOfflineLang(c: Context, lang: OfflineSourceLang) {
+        prefs(c).edit().putString(KEY_OFFLINE_LANG, lang.id).apply()
     }
 
     fun loadConfig(c: Context): DirectVisionConfig {

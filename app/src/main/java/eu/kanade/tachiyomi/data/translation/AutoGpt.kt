@@ -94,7 +94,11 @@ internal class AutoGpt(private val a: ReaderActivity) {
                         }
                         blocked = if (e is VisionPage.LinkLost) "旧助手未确认结果，请手动检查后继续" else e.message?.take(120) ?: "请检查连接"
                         status.value = "已暂停"
-                        val prefix = if (target is VisionTarget.DirectApi) "API 自动翻译已暂停" else "GPT 自动翻译已暂停"
+                        val prefix = when (target) {
+                            is VisionTarget.DirectApi -> "API 自动翻译已暂停"
+                            is VisionTarget.OfflineFree -> "离线自动翻译已暂停"
+                            is VisionTarget.PcAssistant -> "GPT 自动翻译已暂停"
+                        }
                         if (resumed) toast("$prefix · $blocked")
                     } finally { updateProgress() }
                 }
@@ -104,6 +108,10 @@ internal class AutoGpt(private val a: ReaderActivity) {
 
     private fun reconnect() {
         val target = VisionPage.activeTarget() ?: return
+        if (target is VisionTarget.OfflineFree) {
+            offline = false
+            return
+        }
         if (retry?.isActive == true || !resumed || mode == 0) return
         val direct = target is VisionTarget.DirectApi
         retry = a.lifecycleScope.launch {

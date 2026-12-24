@@ -355,6 +355,12 @@ dependencies {
     // String similarity
     implementation(libs.stringSimilarity)
 
+    // Offline free mode: ML Kit bundled OCR (JA/KO/Latin) + on-demand offline translation
+    implementation(libs.mlkit.text.recognition)
+    implementation(libs.mlkit.text.recognition.japanese)
+    implementation(libs.mlkit.text.recognition.korean)
+    implementation(libs.mlkit.translate)
+
     // GraphQL generation
     implementation(libs.apollo)
     implementation(libs.apollo.adapters)
