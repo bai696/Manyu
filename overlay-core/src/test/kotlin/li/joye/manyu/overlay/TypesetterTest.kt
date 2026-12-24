@@ -235,4 +235,47 @@ class TypesetterTest {
             assertTrue(card.box.isInside(690, 1400), "card stays on the page")
         }
     }
+
+    @Test
+    fun overflowCardNearLeftEdgeKeepsGlyphsInsidePageWithPadding() {
+        val pageWidth = 690
+        val pageHeight = 1200
+        // Narrow box hugging x=0 with text long enough to force overflowCard()
+        val leftRegion = region(0, 2f, 200f, 82f, 260f, "这句台词稍微长一点点")
+        val plan = typesetter.plan(pageWidth, pageHeight, listOf(leftRegion))
+
+        assertEquals("placed", plan.statuses.single().status)
+        val card = plan.cards.single()
+        assertTrue(card.background.isInside(pageWidth, pageHeight), "background must stay inside page")
+        assertEquals(0f, card.background.left, 0.01f, "expanded left edge should clamp to page left")
+
+        val allGlyphs = card.lines.flatMap { it.glyphs }
+        assertEquals(10, allGlyphs.size)
+        for (g in allGlyphs) {
+            assertTrue(g.x >= card.background.left + 2f, "glyph x=${g.x} must stay inside left padding")
+            assertTrue(g.x + g.advance <= card.background.right - 2f, "glyph right must stay inside background")
+            assertTrue(g.baseline + fonts.ascent(g.size) >= card.background.top, "glyph top inside background")
+            assertTrue(g.baseline + fonts.descent(g.size) <= card.background.bottom, "glyph bottom inside background")
+        }
+    }
+
+    @Test
+    fun overflowCardUnclampedPreservesOriginalCenteredLayout() {
+        val pageWidth = 690
+        val pageHeight = 1200
+        val centeredRegion = region(0, 300f, 400f, 380f, 460f, "这句台词稍微长一点点")
+        val plan = typesetter.plan(pageWidth, pageHeight, listOf(centeredRegion))
+
+        assertEquals("placed", plan.statuses.single().status)
+        val card = plan.cards.single()
+        val source = centeredRegion.sourceBox
+        // Unclamped overflowCard keeps box == source and symmetrically expanded background around source
+        assertEquals(source, card.box)
+        assertEquals(source.centerX, card.background.centerX, 0.01f)
+        assertEquals(source.centerY, card.background.centerY, 0.01f)
+        assertTrue(card.background.width > source.width + 1f, "must have gone through overflowCard expansion")
+        val firstLine = card.lines.first().glyphs
+        val lineCenterX = (firstLine.first().x + firstLine.last().x + firstLine.last().advance) / 2f
+        assertEquals(source.centerX, lineCenterX, 0.5f)
+    }
 }

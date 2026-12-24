@@ -34,7 +34,9 @@ internal suspend fun collectSearchPages(
     fun needsFallback() = primary != fallback && (!anyExact || fallback.hasHanTitle())
     suspend fun load(text: String, page: Int): Boolean {
         if (attempts > 0 && (attempts >= 3 || !budget.take())) {
-            incomplete = true
+            // Stopping optional extra pagination due to shared budget is not a source error;
+            // only mark incomplete if we couldn't even collect any titles via a fallback query.
+            if (titles.isEmpty()) incomplete = true
             return false
         }
         attempts++

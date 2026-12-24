@@ -1,45 +1,67 @@
 # 漫屿 Manyu
 
-Android 漫画阅读器与 Windows 翻译助手。手机负责阅读、缓存和嵌字，电脑负责连接翻译服务。当前源码对应 **V8.2 测试版**。
+面向日漫 / 韩漫生肉阅读的 Android AI 视觉翻译漫画阅读器。**默认手机直连 OpenAI 兼容视觉 API**（无需电脑端），内置端侧漫画文字与气泡检测模型，采用 **编号打标（Set-of-Mark）+ 视觉模型直译 + 原图轮廓自适应嵌字** 链路，并支持跨话自动译名记忆与后台剧情汇总。同时保留可选的 Windows 电脑 GPT 助手模式。
 
-[构建指南](docs/BUILD.md) · [连接与使用](windows/使用说明.txt) · [数据与隐私](SECURITY.md) · [上游与许可](NOTICE.md)
+[使用说明](docs/USAGE.md) · [构建指南](docs/BUILD.md) · [电脑助手说明](windows/使用说明.txt) · [数据与隐私](SECURITY.md) · [上游与许可](NOTICE.md)
 
-公开版不预装在线漫画源，也不会自动安装或信任扩展。可以阅读本地漫画，或通过扩展管理功能自行添加可信来源。
+公开版不预装在线漫画源，也不会自动安装或信任扩展。你可以直接阅读本地漫画，或通过扩展管理自行添加可信来源。
 
-## 阅读流程
+## 核心特性
 
-1. 手机在原图上绘制可关闭的中文覆盖层。对白会按可用空间调整字号、断行和横竖排，浅色气泡可按轮廓限制覆盖范围。
-2. 自动翻译按作品开启，可以只翻当前页，也可以提前翻后续页面或章节。手动切回原文后会记住选择。
-3. 启用记忆后，可维护作品译名、人物备注和冲突处理。翻译任务可能携带作品上下文。
-4. 电脑助手支持可信局域网和 Tailscale、固定配对码、系统托盘及可选登录自启。阅读器在前台断线时会尝试恢复。任务已提交但结果不明时暂停，避免盲目重发。
+1. **手机直连视觉 API（默认模式，开箱即用）**
+   - 支持标准 OpenAI 兼容视觉接口（阿里云百炼 `qwen3-vl-plus`、智谱 `glm-4.6v`、OpenAI `gpt-4o` 等），API Key 通过 Android Keystore 本机加密保存。
+   - **本地找框 + 编号打标（Set-of-Mark）**：内置约 11 MB 的漫画专用 ONNX 检测模型（复用包内已有 ONNX Runtime，支持超长韩漫条漫自动重叠切块），在手机端先精准框出气泡与无气泡文字并绘制避让编号，再交给视觉模型按编号直译、剔除纯拟声词；不再依赖大模型盲猜坐标，有效解决漏框、偏框和吞边框问题（也保留「模型自猜坐标」回退模式）。
+2. **原生级覆盖层排版与深浅底自适应**
+   - 在原图上绘制可随时关闭的中文覆盖层，支持单页与**整章一键切换原文 / 译文**。
+   - `BubbleFillSampler` 自动识别白底气泡与黑底/深底反白文字，浅色气泡通过 `BubbleMask` 贴合气泡内轮廓排版，自动调节字号、断行与横竖排。
+3. **跨话作品记忆与后台集中汇总（直连 API / 电脑助手通用）**
+   - 在漫画详情「本作译名与设定」中可维护固定译名、作品背景与人物备注；即使未开启自动收录，直连翻译也会自动带入固定译名与背景。
+   - 开启「作品自动记忆」与「后台集中记忆」后，逐页自动提取人物/地点/组织译名与人物线索（逐字印证防幻觉），并每 10 页 / 章末自动发起纯文本批量总结，持续维护人物档案与剧情摘要。
+4. **阅读体验与搜索优化**
+   - 支持按作品开启自动翻译与多页并发预译（1–6 并发），完整译文持久化缓存在本机。
+   - 统一搜索支持简繁/片假名归一与动态翻页预算，漫画分类支持按图源边到边流式刷新，减少慢源阻塞。
+5. **可选：Windows 电脑 GPT 助手**
+   - 如希望复用 ChatGPT 套餐额度而非独立 API 余额，可在阅读器弹窗切换为「电脑 GPT 助手」，通过局域网或 Tailscale 加密配对使用。
 
 ## 快速开始
 
-从源码构建需要 JDK 21、Android SDK 37.2、Windows x64、Node.js 26 以及 .NET Framework C# 编译器。首次构建需能访问依赖仓库。在项目根目录运行 PowerShell。
+### 1. 直接使用（推荐：手机直连视觉 API）
+1. 安装 `app-arm64-v8a-debug.apk`（或自行编译）。
+2. 打开任意本地或扩展漫画，长按阅读页打开 **「视觉 API 直连」**（默认已选中）。
+3. 填入 Base URL（如 `https://dashscope.aliyuncs.com/compatible-mode/v1`）、API Key 与视觉模型名（如 `qwen3-vl-plus`），定位模式保持默认 **「编号打标（推荐）」**，点「测试连接」后即可开始阅读翻译。
+4. 如需跨话统一译名，在漫画详情页进入 **「本作译名与设定」** 填写固定译名或开启自动记忆。
+
+### 2. 从源码构建
+需要 JDK 21 与 Android SDK 37.2（仅需构建 Windows 助手时才需要 Node.js 26 与 .NET Framework C# 编译器）。在项目根目录运行 PowerShell：
 
 ```powershell
-.\gradlew.bat :app:assembleDebug :overlay-core:test --no-configuration-cache --max-workers=2 "-Dorg.gradle.isolated-projects=false"
-.\windows\build.cmd
+.\gradlew.bat :overlay-core:test :app:testDebugUnitTest :app:assembleDebug --no-configuration-cache --max-workers=2 "-Dorg.gradle.isolated-projects=false"
 ```
 
-手机安装 `app/build/outputs/apk/debug/app-arm64-v8a-debug.apk`。电脑首次使用时运行 `windows/2-Login.cmd`，再双击 `windows/Manyu.exe`。选择可信网卡并启动，手机长按漫画页，打开「电脑 GPT」并测试配对。
+生成的安装包位于 `app/build/outputs/apk/debug/app-arm64-v8a-debug.apk`。如需同时构建可选的 Windows 助手，请再运行 `.\windows\build.cmd`。
 
-翻译依赖可用的账号授权、模型和网络，可能消耗套餐额度。未缓存的页面会离开手机。请先阅读[隐私说明](SECURITY.md)。此项目由社区独立开发，与上游项目和服务提供方没有官方隶属关系。
+> 隐私与额度提示：未命中本机缓存的页面图像（及已开启的本作品译名/文本记忆）会发送至你自行配置的视觉 API 服务商，并消耗对应接口额度。请先阅读[隐私说明](SECURITY.md)。此项目由社区独立开发，与上游项目及各模型服务商没有官方隶属关系。
 
 ## 公开源码与本地版本的差异
 
-- 此仓库聚焦 GPT 图片翻译，保留 OCR 源码。默认不带 NCNN 预编译库、韩文识别模型和 Noto Sans SC 字体。部分本地识别功能需要额外资源，显示可回退至系统字体。
-- 已移除八个阅读进度同步服务的客户端配置和 Google 服务配置。请勿依赖这些服务登录，默认构建关闭遥测。
-- 不含漫画样张、个人配对、账号、签名密钥、安装包和历史开发记录。自行编译的调试签名通常与已有安装不同。请先备份数据，勿直接卸载原应用。
+- 仓库内置编号打标所需的轻量化漫画检测模型（`app/src/main/assets/direct-vision/detector-v4-s_int8.onnx`），无需额外下载；旧版离线 OCR 所需的 NCNN 预编译库、韩文识别模型与 Noto Sans SC 字体默认不随源码附带，显示字体可正常回退至系统字体。
+- 已移除阅读进度同步服务客户端配置与 Google 服务配置，默认构建关闭遥测。
+- 不含漫画样张、个人 API 密钥、配对记录与签名密钥。自行编译的调试签名与已有安装不同，请勿直接覆盖卸载原应用。
 
 ## 代码导航
 
 | 位置 | 主要内容 |
 | --- | --- |
-| [app](app/src/main/java/eu/kanade/tachiyomi/data/translation) | 连接、翻译调度、作品记忆及缓存 |
-| [overlay-core](overlay-core) | Kotlin 排版器、气泡轮廓和测试 |
-| [windows](windows) | Node.js 服务、Windows 托盘和模拟测试 |
-| [third-party](third-party/yakuyomi-engine) | Yakuyomi 引擎与 JNI 源码 |
-| [tools](tools) | 本地可选资源的校验和导入 |
+| [app/.../translation](app/src/main/java/eu/kanade/tachiyomi/data/translation) | 视觉 API 直连、编号打标检测与渲染、作品自动记忆、后台集中记忆、并发调度与缓存 |
+| [overlay-core](overlay-core) | 纯 Kotlin 排版引擎、气泡轮廓与测试 |
+| [app/.../globalsearch](app/src/main/java/eu/kanade/tachiyomi/ui/browse/source/globalsearch) | 统一搜索、排序、章节探活与分类流式浏览 |
+| [windows](windows) | 可选 Windows 电脑 GPT 助手（Node.js 服务与托盘） |
+| [third-party](third-party/yakuyomi-engine) | Yakuyomi 引擎与 ONNX Runtime 依赖封装 |
 
-欢迎提交问题和改进。请说明设备、系统版本、重现步骤及预期表现，截图请先脱敏。
+## 致谢与第三方组件
+
+- 编号打标（Set-of-Mark）模式的端侧漫画文字与气泡检测模型来自 [ogkalu/comic-text-and-bubble-detector](https://huggingface.co/ogkalu/comic-text-and-bubble-detector)（`detector-v4-s_int8.onnx`，Apache-2.0 License）。
+- 端侧推理运行时基于 [ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT License）。
+- Android 阅读器框架与排版/引擎上游声明详见 [NOTICE.md](NOTICE.md)。
+
+欢迎提交 Issue 和 PR。反馈问题请说明设备型号、系统版本、使用模型、重现步骤与脱敏截图。

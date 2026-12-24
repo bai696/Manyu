@@ -13,8 +13,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import eu.kanade.presentation.components.AdaptiveSheet
+import eu.kanade.tachiyomi.data.translation.VisionPage
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.ContentCopy
 import mihon.icons.materialsymbols.rounded.Photo
@@ -34,10 +36,12 @@ fun ReaderPageActionsDialog(
     onVision: () -> Unit,
 ) {
     var showSetCoverDialog by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val visionLabel = if (VisionPage.isDirectMode(context)) "API 直连 · 翻译本页" else "电脑 GPT · 翻译本页"
 
     AdaptiveSheet(onDismissRequest = onDismissRequest) {
         androidx.compose.foundation.layout.Column {
-            TextButton(onClick = { onVision(); onDismissRequest() }) { Text("电脑 GPT · 翻译本页") }
+            TextButton(onClick = { onVision(); onDismissRequest() }) { Text(visionLabel) }
         Row(
             modifier = Modifier.padding(vertical = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),

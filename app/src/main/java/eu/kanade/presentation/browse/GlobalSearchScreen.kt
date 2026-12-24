@@ -229,9 +229,11 @@ private fun CategoryResults(
     onRetry: () -> Unit,
 ) {
     ManyuSectionHeading(category.label)
+    if (result.loading) {
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+    }
     when {
-        result.loading -> {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
+        result.loading && result.works.isEmpty() -> {
             Text("正在加载分类", Modifier.padding(horizontal = 20.dp))
         }
         result.works.isEmpty() -> ManyuEmptyState(
@@ -262,10 +264,10 @@ private fun CategoryResults(
             }
         }
     }
-    if (result.works.isNotEmpty() && result.unsupported > 0) {
+    if (!result.loading && result.works.isNotEmpty() && result.unsupported > 0) {
         Text("部分目录不支持此分类", Modifier.padding(horizontal = 20.dp))
     }
-    if (result.works.isNotEmpty() && result.failed > 0) {
+    if (!result.loading && result.works.isNotEmpty() && result.failed > 0) {
         TextButton(onClick = onRetry, Modifier.padding(horizontal = 20.dp)) { Text("部分请求失败，重试") }
     }
 }

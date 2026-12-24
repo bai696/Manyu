@@ -421,5 +421,21 @@ internal class VisionNames(context: Context, private val id: Long) {
         "上批 ${batch.pages.size} 页 · 处理译名 $terms 条、人物线索 $facts 条 · ${result.optLong("usage")} Token"
     }
 
-    private companion object { val lock = Any() }
+    companion object {
+        private val lock = Any()
+
+        /** 仅携带固定译名、作品背景与人物备注（未开启自动收录时也供直连模式使用）。 */
+        fun profilePrompt(profile: MangaTranslationProfile): JSONObject {
+            val fixed = profile.terms.toMap()
+            require(fixed.size <= 120 && fixed.all { it.key.length <= 64 && it.value.length <= 64 }) {
+                "GPT 最多支持 120 条固定译名，每项原文及译文各限 64 字"
+            }
+            return JSONObject()
+                .put("glossaryOnly", true)
+                .put("visualFacts", false)
+                .put("fixed", JSONObject(fixed))
+                .put("background", profile.background.take(400))
+                .put("characterNotes", profile.characterNotes.take(1200))
+        }
+    }
 }

@@ -11,13 +11,13 @@ import eu.kanade.tachiyomi.ui.work.normalizedWords
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.transformLatest
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -110,21 +110,58 @@ internal class ManyuCategorySearch(
         .map { sources -> sources.filterNot { it.isUsedLast || it.isStub || it.isLocal() } }
         .distinctUntilChangedBy { sources -> sources.map { it.id }.toSet() }
         .transformLatest { sources ->
-            emit(ManyuCategoryResults())
-            val results = coroutineScope {
-                sources.map { source -> async { permits.withPermit { query(source, category) } } }.awaitAll()
+            if (sources.isEmpty()) {
+                emit(ManyuCategoryResults(loading = false))
+                return@transformLatest
             }
-            val pages = results.filterIsInstance<Result.Page>()
-            val works = withContext(Dispatchers.Default) { groupWorks(pages.flatMap { it.variants }) }
-            emit(
-                ManyuCategoryResults(
-                    loading = false,
-                    works = works,
-                    queried = pages.size,
-                    unsupported = results.count { it == Result.Unsupported },
-                    failed = results.count { it == Result.Failed },
-                ),
-            )
+            emit(ManyuCategoryResults(loading = true))
+            val channel = Channel<Pair<Int, Result>>(Channel.UNLIMITED)
+            coroutineScope {
+                sources.forEachIndexed { index, source ->
+                    launch {
+                        val res = permits.withPermit { query(source, category) }
+                        channel.send(index to res)
+                    }
+                }
+                val collected = arrayOfNulls<Result>(sources.size)
+                var completed = 0
+                var queried = 0
+                var unsupported = 0
+                var failed = 0
+                var lastWorks = emptyList<ManyuWork>()
+
+                while (completed < sources.size) {
+                    val (idx, res) = channel.receive()
+                    collected[idx] = res
+                    completed++
+                    var hasNewItems = false
+                    when (res) {
+                        is Result.Page -> {
+                            queried++
+                            hasNewItems = res.variants.isNotEmpty()
+                        }
+                        Result.Unsupported -> unsupported++
+                        Result.Failed -> failed++
+                    }
+                    val done = completed == sources.size
+                    if (hasNewItems || done) {
+                        val variants = collected.asSequence()
+                            .filterIsInstance<Result.Page>()
+                            .flatMap { it.variants.asSequence() }
+                            .toList()
+                        lastWorks = withContext(Dispatchers.Default) { groupWorks(variants) }
+                        emit(
+                            ManyuCategoryResults(
+                                loading = !done,
+                                works = lastWorks,
+                                queried = queried,
+                                unsupported = unsupported,
+                                failed = failed,
+                            ),
+                        )
+                    }
+                }
+            }
         }.catch { emit(ManyuCategoryResults(loading = false, failed = 1)) }
 
     private suspend fun query(source: Source, category: ManyuCategory): Result = try {

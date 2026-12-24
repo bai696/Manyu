@@ -241,19 +241,32 @@ class Typesetter(
         val steps = listOf(0.8f to 1.5f, 0.7f to 1.6f, 0.65f to 1.8f, 0.55f to 2f)
         for ((scale, tolerance) in steps) {
             val size = max(style.minGlyphPx, baseSize * scale)
-            val lines = if (region.vertical) {
-                fitVertical(text, source, size, tolerance)
-            } else {
-                fitHorizontal(text, source, size, tolerance)
-            } ?: continue
             val growW = source.width * (tolerance - 1f) / 2f
             val growH = source.height * (tolerance - 1f) / 2f
-            val box = Box(source.left - growW, source.top - growH, source.right + growW, source.bottom + growH)
-                .expandClamped(0f, pageWidth, pageHeight)
+            val expanded = Box(source.left - growW, source.top - growH, source.right + growW, source.bottom + growH)
+            val box = expanded.expandClamped(0f, pageWidth, pageHeight)
             if (cardCollides(box, placedCards, placedSources)) continue
+            val clamped = box != expanded
+            val textBox: Box
+            val lines = if (!clamped) {
+                textBox = source
+                if (region.vertical) {
+                    fitVertical(text, source, size, tolerance)
+                } else {
+                    fitHorizontal(text, source, size, tolerance)
+                }
+            } else {
+                val pad = min(max(2f, size * 0.2f), min(box.width, box.height) * 0.12f)
+                textBox = box.inset(pad, pad)
+                if (region.vertical) {
+                    fitVertical(text, textBox, size, 1f)
+                } else {
+                    fitHorizontal(text, textBox, size, 1f, forbidClosingLineStart = false)
+                }
+            } ?: continue
             return CardPlan(
                 regionIndex = region.index,
-                box = source,
+                box = textBox,
                 background = box,
                 rotationDeg = if (region.rotated) region.angle else 0f,
                 cornerRadiusDp = style.cornerRadiusDp,
@@ -370,7 +383,13 @@ class Typesetter(
         return lines
     }
 
-    private fun fitHorizontal(text: String, box: Box, size: Float, tolerance: Float = 1f): List<LinePlan>? {
+    private fun fitHorizontal(
+        text: String,
+        box: Box,
+        size: Float,
+        tolerance: Float = 1f,
+        forbidClosingLineStart: Boolean = tolerance == 1f,
+    ): List<LinePlan>? {
         val innerW = box.width * tolerance - 2f
         val innerH = box.height * tolerance - 2f
         if (innerW < size * 0.8f || innerH < size) return null
@@ -379,7 +398,7 @@ class Typesetter(
             balanced(text, List(greedy.size) { innerW }, size, fonts) ?: greedy
         } else greedy
         if (lines.isEmpty()) return null
-        if (tolerance == 1f && lines.drop(1).any { it.firstOrNull()?.let { c -> c in closing } == true }) return null
+        if (forbidClosingLineStart && lines.drop(1).any { it.firstOrNull()?.let { c -> c in closing } == true }) return null
         val lineH = size * style.horizontalLineFactor
         if (lines.size * lineH + 2f > innerH) return null
         if (lines.any { fonts.advance(it, size) > innerW + 0.5f }) return null

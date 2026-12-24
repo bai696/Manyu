@@ -19,8 +19,8 @@ dependencies {
     api(project(":manyu-inference-core"))
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp.core)
-    // 韩文 OCR：PaddleOCR PP-OCRv5 Korean rec（ONNX）。日文仍走 NCNN CTC。
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+    // 韩文 OCR 与直连编号打标检测器共用 ONNX Runtime，向 :app 透传避免重复打包。
+    api("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly(libs.junit.platform.launcher)
 }

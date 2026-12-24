@@ -160,17 +160,36 @@ class ManyuSmartSearchTest {
 
     @Test
     fun fuzzyResultsFillTheSlotsOfEmptyHitsWithinBudget() {
-        val works = (1L..16L).map { SearchWork(ManyuWork(listOf(variant(it, "A$it", null))), 3) }
+        val works = (1L..24L).map { SearchWork(ManyuWork(listOf(variant(it, "A$it", null))), 3) }
         val first = chapterProbeTargets(works, emptySet(), emptyMap(), true)
-        assertEquals(6, first.size)
+        assertEquals(12, first.size)
         val empty = first.associate { it.chapterCountKey to 0 }
         val extra = chapterProbeTargets(works, empty.keys, empty, true)
-        assertEquals(listOf(7L, 8L, 9L, 10L), extra.map { it.sourceId })
+        assertEquals((13L..18L).toList(), extra.map { it.sourceId })
         val checked = empty + extra.associate { it.chapterCountKey to 0 }
         assertTrue(chapterProbeTargets(works, checked.keys, checked, true).isEmpty())
         val rows = catalogRows(works, empty + (extra.first().chapterCountKey to 10))
-        assertEquals(7L, rows.related.single().representative.sourceId)
-        assertEquals(9, rows.pending.size)
+        assertEquals(13L, rows.related.single().representative.sourceId)
+        assertEquals(11, rows.pending.size)
+    }
+
+    @Test
+    fun exactMatchesProbeBeforeFuzzyAndDynamicBudgetDoesNotFlagValidFirstPage() = runBlocking {
+        val fuzzy = SearchWork(ManyuWork(listOf(variant(1, "Fuzzy", null))), 3)
+        val exact = SearchWork(ManyuWork(listOf(variant(2, "Exact", null))), 0)
+        val targets = chapterProbeTargets(listOf(fuzzy, exact), emptySet(), emptyMap(), settled = false)
+        assertEquals(listOf(2L, 1L), targets.map { it.sourceId })
+
+        assertEquals(8, searchExtraBudget(queryLength = 3, onlineSources = 2))
+        assertEquals(20, searchExtraBudget(queryLength = 3, onlineSources = 10))
+        assertEquals(24, searchExtraBudget(queryLength = 3, onlineSources = 30))
+        assertEquals(2, searchExtraBudget(queryLength = 1, onlineSources = 1))
+
+        val hits = collectSearchPages("目标", "目标", emptyList(), SearchBudget(0)) { _, _ ->
+            MangasPage(listOf(item("相关作品")), hasNextPage = true)
+        }
+        assertEquals(1, hits.titles.size)
+        assertFalse(hits.incomplete)
     }
 
     @Test

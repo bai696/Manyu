@@ -151,8 +151,8 @@ class ManyuMangaProfileScreen(
                 if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodyMedium)
 
                 HorizontalDivider()
-                Text("GPT 作品记忆 · 记忆版 7", style = MaterialTheme.typography.titleMedium)
-                Text("开启后新请求会提取人物、地点和组织。首次提取即试用。相同原名和类型出现不同译法时沿用首译，类型冲突时暂停。手动指定优先。仅修改固定译名后，重开旧页时会校正缓存中能明确匹配的名字。GPT 会结合画面和多处对白提取身份、性别、关系、称呼和别名。人物信息需两图一致且至少一次有直接陈述，纯推断留待核对。关闭后保留记录。")
+                Text("作品自动记忆 · 记忆版 7（电脑 GPT / 直连 API 通用）", style = MaterialTheme.typography.titleMedium)
+                Text("开启后新请求会提取人物、地点和组织。首次提取即试用。相同原名和类型出现不同译法时沿用首译，类型冲突时暂停。手动指定优先。仅修改固定译名后，重开旧页时会校正缓存中能明确匹配的名字。模型会结合画面和多处对白提取身份、性别、关系、称呼和别名。人物信息需两图一致且至少一次有直接陈述，纯推断留待核对。关闭后保留记录。")
                 Switch(checked = useNames, onCheckedChange = {
                     memory.enabled = it
                     if (it && batch.enabled) batch.resume()
@@ -160,7 +160,7 @@ class ManyuMangaProfileScreen(
                 })
                 if (useNames) {
                     Text("后台集中记忆", style = MaterialTheme.typography.titleMedium)
-                    Text("每 10 页或译到末页、切换章节时，额外提交本章已翻译的原文和译文给 GPT，消耗套餐额度。含重新打开的缓存页。关闭后暂停新批次。")
+                    Text("每 10 页或译到末页、切换章节时，额外提交本章已翻译的原文和译文做剧情摘要与跨页人物补录（纯文本请求，会额外消耗对应接口额度）。含重新打开的缓存页。关闭后暂停新批次。")
                     Switch(checked = useBatch, onCheckedChange = {
                         batch.enabled = it
                         useBatch = it

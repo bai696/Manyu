@@ -105,8 +105,14 @@ internal class ChapterMemory(context: Context, private val mangaId: Long) {
             try {
                 delay(1800)
                 process()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                notice("等待恢复 · 请重新测试配对，已发批次仅查询")
+                if (VisionPage.isDirectMode(app)) {
+                    notice("直连后台整理暂未完成 · 点检查并继续可重试")
+                } else {
+                    notice("等待恢复 · 请重新测试配对，已发批次仅查询")
+                }
             } finally {
                 val restart = synchronized(lock) {
                     running.remove(mangaId)
@@ -137,6 +143,37 @@ internal class ChapterMemory(context: Context, private val mangaId: Long) {
                     queue.finish(batch.token, false, summary)
                     save(queue)
                     settings.edit().putBoolean("batch_blocked_$mangaId", false).apply()
+                }
+                polls = 0
+                continue
+            }
+            if (VisionPage.isDirectMode(app)) {
+                val cfg = DirectVisionStore.loadConfig(app)
+                if (!cfg.isReady) {
+                    notice("待配置直连 API · 配置后自动继续整理")
+                    return
+                }
+                notice("直连后台整理中 · ${batch.pages.size} 页")
+                val directResult = try {
+                    DirectVisionClient().analyzeMemoryBatch(cfg, batch)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: DirectVisionException) {
+                    val hint = if (e.rateLimited) {
+                        "直连整理触发限流，稍后自动继续"
+                    } else {
+                        "直连整理未完成：${e.userMessage}"
+                    }
+                    notice(hint)
+                    return
+                }
+                synchronized(lock) {
+                    val queue = read()
+                    val active = queue.active ?: return
+                    if (active.token != batch.token) return
+                    active.result = directResult
+                    active.blocked = false
+                    save(queue)
                 }
                 polls = 0
                 continue

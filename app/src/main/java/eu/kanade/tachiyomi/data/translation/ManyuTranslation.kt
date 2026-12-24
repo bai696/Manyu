@@ -672,7 +672,11 @@ internal class ManyuTranslation(
         page.overlayPlan.value = Typesetter(overlayFonts()).plan(bounds.outWidth, bounds.outHeight, inputs)
     }
 
-    internal fun vision(bmp: Bitmap, groups: org.json.JSONArray): li.joye.manyu.overlay.DrawPlan {
+    internal fun vision(
+        bmp: Bitmap,
+        groups: org.json.JSONArray,
+        direct: Boolean = false,
+    ): li.joye.manyu.overlay.DrawPlan {
         require(groups.length() in 1..100)
         val inputs = List(groups.length()) { i ->
             val row = groups.getJSONObject(i)
@@ -697,9 +701,7 @@ internal class ManyuTranslation(
             }
             overlayRegion(i, region, "placed", null, fill, null).copy(contour = contour)
         }
-        val style = li.joye.manyu.overlay.OverlayStyle(
-            paddingRatio = 0.26f, minFontScale = 0.74f, horizontalLineFactor = 1.18f,
-        )
+        val style = visionOverlayStyle(direct, pageWidth = bmp.width)
         return Typesetter(overlayFonts(), style).plan(bmp.width, bmp.height, inputs)
     }
 
@@ -745,32 +747,23 @@ internal class ManyuTranslation(
     }
 
     private fun bubbleFill(bitmap: Bitmap, region: TextRegion): Int {
-        val x0 = region.x0.toInt(); val x1 = region.x1.toInt()
-        val y0 = region.y0.toInt(); val y1 = region.y1.toInt()
-        if (x1 - x0 < 6 || y1 - y0 < 6) return 0
-        val samples = ArrayList<Int>(25)
-        // Sample the perimeter and the interior; black glyphs can dominate the central pixels.
+        val x0 = region.x0.toInt()
+        val x1 = region.x1.toInt()
+        val y0 = region.y0.toInt()
+        val y1 = region.y1.toInt()
+        if (bitmap.width <= 0 || bitmap.height <= 0 || x1 - x0 < 6 || y1 - y0 < 6) return 0
+        val samples = ArrayList<Int>(24)
+        // Sample the perimeter and the interior; text strokes can dominate the central pixels.
         val grid = intArrayOf(6, 25, 50, 75, 94)
         for (fy in grid) {
             for (fx in grid) {
                 if (fx == 50 && fy == 50) continue
                 val x = (x0 + (x1 - x0) * fx / 100).coerceIn(0, bitmap.width - 1)
                 val y = (y0 + (y1 - y0) * fy / 100).coerceIn(0, bitmap.height - 1)
-                val px = bitmap.getPixel(x, y)
-                val luma = (Color.red(px) * 299 + Color.green(px) * 587 + Color.blue(px) * 114) / 1000
-                if (luma > 40) samples += px
+                samples += bitmap.getPixel(x, y)
             }
         }
-        if (samples.size < 10) return 0
-        val paper = samples.filter { minOf(Color.red(it), Color.green(it), Color.blue(it)) > 222 }
-        if (paper.size >= 10) {
-            val sorted = paper.sortedBy { Color.red(it) + Color.green(it) + Color.blue(it) }
-            return sorted[sorted.size / 2]
-        }
-        val r = samples.map { Color.red(it) }.sorted()[samples.size / 2]
-        val g = samples.map { Color.green(it) }.sorted()[samples.size / 2]
-        val b = samples.map { Color.blue(it) }.sorted()[samples.size / 2]
-        return Color.rgb(r, g, b)
+        return BubbleFillSampler.pick(samples)
     }
 
     private fun overlayRegion(
@@ -869,5 +862,77 @@ internal class ManyuTranslation(
         }
         private val flights = ManyuPageFlights<String, CachedTranslation?>()
         private val modelLock = Mutex()
+
+        internal fun visionOverlayStyle(
+            direct: Boolean = false,
+            pageWidth: Int = 1000,
+        ): li.joye.manyu.overlay.OverlayStyle {
+            val minFontPx = if (pageWidth in 1 until 432) {
+                (pageWidth / 26f).coerceIn(6f, 18f)
+            } else {
+                18f
+            }
+            return li.joye.manyu.overlay.OverlayStyle(
+                minFontPx = minFontPx,
+                paddingRatio = if (direct) 0.35f else 0.26f,
+                minFontScale = 0.74f,
+                horizontalLineFactor = 1.18f,
+            )
+        }
+    }
+}
+
+/**
+ * Pure-Kotlin bubble fill decision (no android.graphics.Bitmap/Color dependency).
+ * Picks a paper-light median for standard light bubbles, a dark median for black/dark
+ * bubbles (ignoring white text strokes), or a mid-tone median otherwise. Returns 0 when
+ * there are too few samples to decide.
+ */
+internal object BubbleFillSampler {
+    private const val MIN_SAMPLES = 10
+    private const val DARK_LUMA_MAX = 40
+    private const val PAPER_MIN_CHANNEL = 222
+
+    fun pick(samples: List<Int>): Int {
+        if (samples.size < MIN_SAMPLES) return 0
+        val bright = ArrayList<Int>(samples.size)
+        val dark = ArrayList<Int>(samples.size)
+        for (px in samples) {
+            if (luma(px) > DARK_LUMA_MAX) bright.add(px) else dark.add(px)
+        }
+
+        val paper = bright.filter { minOf(red(it), green(it), blue(it)) > PAPER_MIN_CHANNEL }
+        if (paper.size >= MIN_SAMPLES) {
+            val sorted = paper.sortedBy { red(it) + green(it) + blue(it) }
+            return opaqueRgb(sorted[sorted.size / 2])
+        }
+
+        if (dark.size >= MIN_SAMPLES && (bright.size < MIN_SAMPLES || dark.size >= bright.size)) {
+            return medianRgb(dark)
+        }
+
+        if (bright.size >= MIN_SAMPLES) {
+            return medianRgb(bright)
+        }
+
+        return 0
+    }
+
+    fun rgb(r: Int, g: Int, b: Int): Int =
+        (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+    fun red(color: Int): Int = (color ushr 16) and 0xFF
+    fun green(color: Int): Int = (color ushr 8) and 0xFF
+    fun blue(color: Int): Int = color and 0xFF
+
+    private fun opaqueRgb(color: Int): Int = (0xFF shl 24) or (color and 0x00FFFFFF)
+
+    private fun luma(color: Int): Int = (red(color) * 299 + green(color) * 587 + blue(color) * 114) / 1000
+
+    private fun medianRgb(pixels: List<Int>): Int {
+        val r = pixels.map(::red).sorted()[pixels.size / 2]
+        val g = pixels.map(::green).sorted()[pixels.size / 2]
+        val b = pixels.map(::blue).sorted()[pixels.size / 2]
+        return rgb(r, g, b)
     }
 }

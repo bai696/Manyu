@@ -36,6 +36,7 @@ manyu-signing.properties
 *.bak
 *.hprof
 *.onnx
+!app/src/main/assets/direct-vision/detector-v4-s_int8.onnx
 *.so
 *.a
 **/google-services.json

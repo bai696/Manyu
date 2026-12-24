@@ -182,7 +182,8 @@ abstract class SearchViewModel(
             } else {
                 emptyList()
             }
-            val budget = SearchBudget(if (query.length == 1) 2 else 8)
+            val onlineCount = sources.count { !it.isLocal() }
+            val budget = SearchBudget(searchExtraBudget(query.length, onlineCount))
             val now = SystemClock.elapsedRealtime()
             val existing = state.value.items
             val items = sources.associateWith { source ->
@@ -318,6 +319,10 @@ abstract class SearchViewModel(
 // A deliberate resubmission can follow a login or a change in catalog availability.
 internal fun canReuseSearch(ageMs: Long, empty: Boolean, debounce: Boolean): Boolean =
     ageMs in 0L until 120_000L && (!empty || debounce)
+
+// Scale extra paging/fallback budget with enabled online sources so multi-source setups don't starve.
+internal fun searchExtraBudget(queryLength: Int, onlineSources: Int): Int =
+    if (queryLength <= 1) onlineSources.coerceIn(2, 4) else (onlineSources * 2).coerceIn(8, 24)
 
 enum class SourceFilter {
     All,

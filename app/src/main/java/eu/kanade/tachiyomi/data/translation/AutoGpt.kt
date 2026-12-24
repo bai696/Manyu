@@ -48,7 +48,7 @@ internal class AutoGpt(private val a: ReaderActivity) {
             if (mode != 0) {
                 append("本章已就绪 $completed/${pages.size}")
                 if (active.isNotEmpty()) append(" · 处理中 $active")
-                else append(" · 并发 ${minOf(width, VisionPage.capacity)}")
+                else append(" · 并发 ${minOf(width, VisionPage.effectiveCapacity())}")
             }
             if (unchecked.isNotEmpty()) append("  待核对页 " + unchecked.joinToString("、"))
         }
@@ -60,7 +60,7 @@ internal class AutoGpt(private val a: ReaderActivity) {
     init {
         a.lifecycleScope.launch {
             VisionPage.restore(a)
-            if (VisionPage.connection() != null) wake()
+            if (VisionPage.activeTarget() != null) wake()
             for (event in events) {
                 val anchor = focus ?: continue
                 val version = generation
@@ -69,18 +69,24 @@ internal class AutoGpt(private val a: ReaderActivity) {
                     reconnect()
                     continue
                 }
-                val connection = VisionPage.connection() ?: continue
+                val target = VisionPage.activeTarget() ?: continue
                 delay(320)
                 if (generation != version) continue
                 launch worker@{
                     try {
-                        runWindow(anchor, version, connection, mode)
+                        runWindow(anchor, version, target, mode)
                         if (generation == version) status.value = "自动开"
                     } catch (e: CancellationException) {
                         currentCoroutineContext().ensureActive()
                     } catch (e: Exception) {
-                        if (mode == 0 || connection != VisionPage.connection() || (version != generation && e.message?.contains("429") != true)) return@worker
+                        if (mode == 0 || target != VisionPage.activeTarget() || (version != generation && e.message?.contains("429") != true)) return@worker
                         generation++
+                        if (target is VisionTarget.DirectApi && e is DirectVisionException && e.httpStatus in setOf(401, 403)) {
+                            blocked = "API Key 无效或无权限"
+                            status.value = "待配置"
+                            if (resumed) toast("API 自动翻译已暂停 · $blocked")
+                            return@worker
+                        }
                         if (e is VisionPage.LinkLost && e.wasSafe) {
                             offline = true
                             reconnect()
@@ -88,7 +94,8 @@ internal class AutoGpt(private val a: ReaderActivity) {
                         }
                         blocked = if (e is VisionPage.LinkLost) "旧助手未确认结果，请手动检查后继续" else e.message?.take(120) ?: "请检查连接"
                         status.value = "已暂停"
-                        if (resumed) toast("GPT 自动翻译已暂停 · $blocked")
+                        val prefix = if (target is VisionTarget.DirectApi) "API 自动翻译已暂停" else "GPT 自动翻译已暂停"
+                        if (resumed) toast("$prefix · $blocked")
                     } finally { updateProgress() }
                 }
             }
@@ -96,31 +103,38 @@ internal class AutoGpt(private val a: ReaderActivity) {
     }
 
     private fun reconnect() {
-        val link = VisionPage.connection() ?: return
+        val target = VisionPage.activeTarget() ?: return
         if (retry?.isActive == true || !resumed || mode == 0) return
+        val direct = target is VisionTarget.DirectApi
         retry = a.lifecycleScope.launch {
             var seconds = 2
-            while (offline && resumed && mode != 0 && link == VisionPage.connection()) {
-                status.value = "电脑离线"
+            while (offline && resumed && mode != 0 && target == VisionPage.activeTarget()) {
+                status.value = if (direct) "网络离线" else "电脑离线"
                 delay(seconds * 1000L)
                 status.value = "重连中"
                 try {
-                    val safe = VisionPage.probe(link)
+                    val safe = VisionPage.probeTarget(target)
                     ensureActive()
-                    if (!offline || !resumed || mode == 0 || link != VisionPage.connection()) return@launch
+                    if (!offline || !resumed || mode == 0 || target != VisionPage.activeTarget()) return@launch
                     offline = false
-                    if (!safe) {
+                    if (!direct && !safe) {
                         blocked = "助手不支持安全续传，请手动继续"
                         status.value = "已暂停"
                     } else {
-                        status.value = "电脑在线"
+                        status.value = if (direct) "API 在线" else "电脑在线"
                         wake()
                     }
                     return@launch
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    if (e is java.security.GeneralSecurityException || e.message == "HTTP 403") {
+                    if (direct && e is DirectVisionException && e.httpStatus in setOf(401, 403)) {
+                        offline = false
+                        blocked = "API Key 无效或无权限"
+                        status.value = "待配置"
+                        return@launch
+                    }
+                    if (!direct && (e is java.security.GeneralSecurityException || e.message == "HTTP 403")) {
                         offline = false
                         blocked = "请核对电脑配对码"
                         status.value = "待配对"
@@ -141,11 +155,12 @@ internal class AutoGpt(private val a: ReaderActivity) {
         }
         loading.toList().forEach { it.cancel() }
         updateProgress()
+        val direct = VisionPage.isDirectMode()
         status.value = when {
             mode == 0 -> "自动关"
             blocked != null -> "已暂停"
-            VisionPage.connection() == null -> "待配对"
-            offline -> "电脑离线"
+            VisionPage.activeTarget() == null -> if (direct) "待配置" else "待配对"
+            offline -> if (direct) "网络离线" else "电脑离线"
             else -> "自动开"
         }
         events.trySend(Unit)
@@ -178,7 +193,7 @@ internal class AutoGpt(private val a: ReaderActivity) {
 
     fun connected() {
         offline = false
-        if (VisionPage.connection() == null) return
+        if (VisionPage.activeTarget() == null) return
         blocked = null
         wake()
     }
@@ -186,17 +201,24 @@ internal class AutoGpt(private val a: ReaderActivity) {
     fun configure() {
         val page = focus ?: return toast("请等待页面加载")
         val id = page.chapter.chapter.mangaId
+        val direct = VisionPage.isDirectMode()
         var chosen = mode
         val speed = android.widget.SeekBar(a).apply { max = 5; progress = width - 1 }
         val label = android.widget.TextView(a)
-        fun redraw() { label.text = "并发上限 ${speed.progress + 1} 页 · 旧版助手仅支持 1 页" }
+        fun redraw() {
+            label.text = if (direct) {
+                "并发上限 ${speed.progress + 1} 页 · 受直连配置上限约束"
+            } else {
+                "并发上限 ${speed.progress + 1} 页 · 旧版助手仅支持 1 页"
+            }
+        }
         redraw()
         speed.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(bar: android.widget.SeekBar, n: Int, user: Boolean) = redraw()
             override fun onStartTrackingTouch(bar: android.widget.SeekBar) {}
             override fun onStopTrackingTouch(bar: android.widget.SeekBar) {}
         })
-        val title = if (blocked != null) "已暂停 · $blocked" else "本作 GPT 自动翻译"
+        val title = if (blocked != null) "已暂停 · $blocked" else if (direct) "本作视觉 API 自动翻译" else "本作 GPT 自动翻译"
         AlertDialog.Builder(a).setTitle(title)
             .setSingleChoiceItems(choices.toTypedArray(), chosen) { _, index -> chosen = index }
             .setView(android.widget.LinearLayout(a).apply {
@@ -204,7 +226,11 @@ internal class AutoGpt(private val a: ReaderActivity) {
                 addView(label)
                 addView(speed)
                 addView(android.widget.TextView(a).apply {
-                text = "开启后，在阅读器前台自动发送未缓存的漫画页，消耗 ChatGPT 额度。整章模式可能发送大量图片。切出暂停，已提交页仍会完成。"
+                text = if (direct) {
+                    "开启后，在阅读器前台自动发送未缓存的漫画页至所配视觉 API，消耗对应接口额度。整章模式可能发送大量图片。切出暂停，已提交页仍会完成。"
+                } else {
+                    "开启后，在阅读器前台自动发送未缓存的漫画页，消耗 ChatGPT 额度。整章模式可能发送大量图片。切出暂停，已提交页仍会完成。"
+                }
                 val pad = (16 * resources.displayMetrics.density).toInt()
                 setPadding(pad, pad / 2, pad, pad)
                 })
@@ -218,7 +244,7 @@ internal class AutoGpt(private val a: ReaderActivity) {
                 prefs.edit().putInt("mode_$id", mode).putInt("width_$id", width).apply()
                 blocked = null
                 wake()
-                if (mode != 0 && VisionPage.connection() == null) VisionPage.show(a, page)
+                if (mode != 0 && VisionPage.activeTarget() == null) VisionPage.show(a, page)
                 else toast(choices[mode])
             }.show()
     }
@@ -241,12 +267,12 @@ internal class AutoGpt(private val a: ReaderActivity) {
         try { job.await() } finally { loading.remove(job) }
     }
 
-    private suspend fun runWindow(anchor: ReaderPage, version: Long, connection: Pair<String, String>, choice: Int) {
+    private suspend fun runWindow(anchor: ReaderPage, version: Long, target: VisionTarget, choice: Int) {
         val window = GptWindow(choice)
         val chapter = anchor.chapter
-        val limit = minOf(width, VisionPage.capacity).coerceIn(1, 6)
+        val limit = minOf(width, VisionPage.effectiveCapacity()).coerceIn(1, 6)
         val failure = java.util.concurrent.atomic.AtomicReference<Exception?>()
-        fun current() = generation == version && VisionPage.connection() == connection && failure.get() == null
+        fun current() = generation == version && VisionPage.activeTarget() == target && failure.get() == null
         suspend fun scan(book: ReaderChapter, start: Int) = coroutineScope {
             val pages = book.pages ?: return@coroutineScope
             var tail: Job? = null
@@ -267,7 +293,7 @@ internal class AutoGpt(private val a: ReaderActivity) {
                     var phase = "加载原图"
                     try {
                         if (ready(page)) {
-                            if (current()) VisionPage.process(a, page, connection.first, connection.second,
+                            if (current()) VisionPage.process(a, page, target,
                                 true, ::current, foreground = page === anchor,
                                 beforeCommit = { previous?.join() }) { phase = it }
                         } else if (current() && page === anchor) {
@@ -277,6 +303,9 @@ internal class AutoGpt(private val a: ReaderActivity) {
                         currentCoroutineContext().ensureActive()
                     } catch (e: VisionPage.LinkLost) {
                         failure.compareAndSet(null, e)
+                    } catch (e: DirectVisionException) {
+                        if (e.httpStatus in setOf(401, 403)) failure.compareAndSet(null, e)
+                        else failure.compareAndSet(null, IllegalStateException(VisionPage.explain(e, phase)))
                     } catch (e: VisionPage.VisionFailure) {
                         if (e.message?.contains("本页没有识别到可译文字") == true) skipped.add(key)
                         else failure.compareAndSet(null, e)

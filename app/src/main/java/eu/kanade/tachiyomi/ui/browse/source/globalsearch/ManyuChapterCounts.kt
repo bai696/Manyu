@@ -54,7 +54,7 @@ internal fun summarizeCatalog(title: String, chapters: List<SChapter>): CatalogS
 internal object ManyuChapterCounts {
     private data class Entry(val source: Source, val summary: CatalogSummary, val created: Long)
     private val cache = linkedMapOf<String, Entry>()
-    private val slots = Semaphore(3)
+    private val slots = Semaphore(4)
     private val locks = Array(32) { Mutex() }
 
     @Synchronized
@@ -73,7 +73,7 @@ internal object ManyuChapterCounts {
     }
 
     suspend fun load(source: Source, variant: WorkVariant): Int? = try {
-        withTimeoutOrNull(5_000L) {
+        withTimeoutOrNull(8_000L) {
             slots.withPermit { withContext(Dispatchers.IO) { catalog(source, variant)?.count } }
         }
     } catch (e: CancellationException) {

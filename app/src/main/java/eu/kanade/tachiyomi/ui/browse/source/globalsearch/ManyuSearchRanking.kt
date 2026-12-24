@@ -142,9 +142,9 @@ internal fun chapterProbeTargets(
     counts: Map<String, Int>,
     settled: Boolean,
 ): List<WorkVariant> {
-    val limit = if (settled) 6 + counts.values.count { it == 0 }.coerceAtMost(4) else 3
+    val limit = if (settled) 12 + counts.values.count { it == 0 }.coerceAtMost(6) else 3
     if (attempted.size >= limit) return emptyList()
-    val candidates = hits.filter { it.relevance <= 3 }.map { hit ->
+    val candidates = hits.filter { it.relevance <= 3 }.sortedBy { it.relevance }.map { hit ->
         // A faster foreign catalog must not suppress a later Chinese edition.
         val best = hit.availablePriority(counts) ?: Int.MAX_VALUE
         hit.work.variants.filter { it.readingPriority() < best && it.chapterCountKey !in counts }
