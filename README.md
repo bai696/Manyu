@@ -64,8 +64,10 @@
 
 ## 致谢与第三方组件
 
+- Android 阅读器主体源自 [Mihon](https://github.com/mihonapp/mihon)（`v0.21.3`，Apache-2.0 License）。
+- 翻译引擎与相关组件源自 [joyeli/yakuyomi-engine](https://github.com/joyeli/yakuyomi-engine)（组合 Android 应用遵循 GPL-3.0 License）。
 - 编号打标（Set-of-Mark）模式的端侧漫画文字与气泡检测模型来自 [ogkalu/comic-text-and-bubble-detector](https://huggingface.co/ogkalu/comic-text-and-bubble-detector)（`detector-v4-s_int8.onnx`，Apache-2.0 License）。
 - 端侧推理运行时基于 [ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT License）。
-- Android 阅读器框架与排版/引擎上游声明详见 [NOTICE.md](NOTICE.md)。
+- 完整上游提交与许可声明详见 [NOTICE.md](NOTICE.md)。
 
 欢迎提交 Issue 和 PR。反馈问题请说明设备型号、系统版本、使用模型、重现步骤与脱敏截图。
