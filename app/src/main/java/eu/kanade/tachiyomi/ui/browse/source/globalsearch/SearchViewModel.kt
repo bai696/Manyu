@@ -10,7 +10,12 @@ import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.tachiyomi.extension.ExtensionManager
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.ui.work.hasHanTitle
+import eu.kanade.tachiyomi.ui.work.hasJapaneseKana
+import eu.kanade.tachiyomi.ui.work.hasKoreanHangul
+import eu.kanade.tachiyomi.ui.work.isChineseLanguageTag
 import eu.kanade.tachiyomi.ui.work.languagePriority
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -127,11 +132,10 @@ abstract class SearchViewModel(
     fun updateSearchQuery(query: String?) {
         if (state.value.searchQuery == query) return
         state.update { it.copy(searchQuery = query) }
-        if (workSearch) {
+        if (workSearch && query.isNullOrBlank()) {
             searchJob?.cancel()
             lastQuery = null
-            updateItems(emptyMap(), query?.trim().orEmpty(), preparingSearch = !query.isNullOrBlank())
-            if (!query.isNullOrBlank()) startSearch(debounce = true)
+            updateItems(emptyMap(), "", preparingSearch = false, missingChineseSources = false)
         }
     }
 
@@ -156,35 +160,62 @@ abstract class SearchViewModel(
         lastQuery = query
         lastSourceFilter = sourceFilter
         searchJob?.cancel()
-        if (workSearch) state.update { it.copy(preparingSearch = true) }
+        if (workSearch) {
+            if (!sameQuery) {
+                updateItems(emptyMap(), query, preparingSearch = true, missingChineseSources = false)
+            } else {
+                state.update { it.copy(preparingSearch = true, missingChineseSources = false) }
+            }
+        }
 
         searchJob = viewModelScope.launch {
             if (debounce) delay(400)
-            val sources = try {
+            val recheck = workSearch && !debounce && sameQuery
+            if (recheck) {
+                ManyuChapterCounts.clearEmpty()
+            }
+            val now = SystemClock.elapsedRealtime()
+            val (sources, missingChinese) = try {
                 withContext(Dispatchers.IO) {
                     val enabled = getSelectedSources()
-                    if (workSearch && extensionFilter == null && query.hasHanTitle()) {
-                        enabled.sortedBy { languagePriority(it.lang) }
+                    if (workSearch && extensionFilter == null) {
+                        val filtered = filterSourcesForQuery(query, enabled)
+                        val missingZh = query.hasHanTitle() &&
+                            enabled.any { !it.isLocal() } &&
+                            filtered.none { !it.isLocal() }
+                        val ordered = orderSourcesForSearch(
+                            sources = filtered,
+                            query = query,
+                            pinnedSources = pinnedSources,
+                            health = globalSourceSearchHealth,
+                            nowMs = now,
+                        )
+                        ordered to missingZh
                     } else {
-                        enabled
+                        enabled to false
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                updateItems(emptyMap(), query)
+                updateItems(emptyMap(), query, missingChineseSources = false)
                 return@launch
             }
             val names = if (workSearch && extensionFilter == null && sources.isNotEmpty()) {
-                withContext(Dispatchers.IO) {
-                    SearchMetadata.resolve(query, !debounce && allowMetadata() && sources.any { !it.isLocal() })
+                if (query.hasHanTitle()) {
+                    // Chinese search uses local Simplified/Traditional & Chinese aliases only:
+                    // never blocks on AniList or translates into foreign languages.
+                    SearchMetadata.resolveChineseOnly(query)
+                } else {
+                    withContext(Dispatchers.IO) {
+                        SearchMetadata.resolve(query, !debounce && allowMetadata() && sources.any { !it.isLocal() })
+                    }
                 }
             } else {
                 emptyList()
             }
             val onlineCount = sources.count { !it.isLocal() }
             val budget = SearchBudget(searchExtraBudget(query.length, onlineCount))
-            val now = SystemClock.elapsedRealtime()
             val existing = state.value.items
             val items = sources.associateWith { source ->
                 if (workSearch) {
@@ -196,9 +227,15 @@ abstract class SearchViewModel(
                     existing[source].takeIf { sameQuery } ?: SearchItemResult.Loading
                 }
             }
-            updateItems(items, query, aliases = names, recheck = workSearch && !debounce && sameQuery)
+            updateItems(
+                items = items,
+                query = query,
+                aliases = names,
+                recheck = recheck,
+                missingChineseSources = missingChinese,
+            )
             supervisorScope {
-                // Build the queue from the language-prioritized list, not the UI's sorted map.
+                // Build the queue from the health- and language-prioritized list, not the UI's sorted map.
                 sources.filter { items[it] == SearchItemResult.Loading }.map { source ->
                     async {
                         val result = fetchSearchResult(source, query, names, budget)
@@ -221,6 +258,7 @@ abstract class SearchViewModel(
         names: List<String>,
         budget: SearchBudget,
     ): SearchItemResult = permits.withPermit {
+        val startedAt = SystemClock.elapsedRealtime()
         try {
             withContext(Dispatchers.IO) {
                 if (!workSearch) {
@@ -235,9 +273,18 @@ abstract class SearchViewModel(
                 val hits = collectSearchPages(query, primary, names, budget, fallback, preferHan) { text, page ->
                     source.getSearchManga(page, text, source.getFilterList())
                 }
+                val finishedAt = SystemClock.elapsedRealtime()
                 if (hits.incomplete && hits.titles.isEmpty()) {
+                    if (!source.isLocal()) globalSourceSearchHealth.recordFailure(source.id, finishedAt)
                     SearchItemResult.Error(IllegalStateException("搜索未完成"))
                 } else {
+                    if (!source.isLocal()) {
+                        if (hits.incomplete) {
+                            globalSourceSearchHealth.recordFailure(source.id, finishedAt)
+                        } else {
+                            globalSourceSearchHealth.recordSuccess(source.id, finishedAt - startedAt, finishedAt)
+                        }
+                    }
                     SearchItemResult.Success(
                         networkToLocalManga(hits.titles.map { it.toDomainManga(source.id) }),
                         incomplete = hits.incomplete,
@@ -247,8 +294,10 @@ abstract class SearchViewModel(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (!source.isLocal()) globalSourceSearchHealth.recordFailure(source.id, SystemClock.elapsedRealtime())
             SearchItemResult.Error(e)
         } catch (e: LinkageError) {
+            if (!source.isLocal()) globalSourceSearchHealth.recordFailure(source.id, SystemClock.elapsedRealtime())
             SearchItemResult.Error(e)
         }
     }
@@ -259,6 +308,7 @@ abstract class SearchViewModel(
         preparingSearch: Boolean = false,
         aliases: List<String> = emptyList(),
         recheck: Boolean = false,
+        missingChineseSources: Boolean = false,
     ) {
         state.update {
             it.copy(
@@ -266,6 +316,7 @@ abstract class SearchViewModel(
                 checkRound = if (recheck) it.checkRound + 1 else it.checkRound,
                 searchAliases = aliases,
                 preparingSearch = preparingSearch,
+                missingChineseSources = missingChineseSources,
                 items = items
                     .toSortedMap(sortComparator(items)),
             )
@@ -305,6 +356,7 @@ abstract class SearchViewModel(
         val dialog: Dialog? = null,
         val recentSearches: List<String> = emptyList(),
         val preparingSearch: Boolean = false,
+        val missingChineseSources: Boolean = false,
     ) {
         val progress: Int = items.count { it.value !is SearchItemResult.Loading }
         val total: Int = items.size
@@ -323,6 +375,103 @@ internal fun canReuseSearch(ageMs: Long, empty: Boolean, debounce: Boolean): Boo
 // Scale extra paging/fallback budget with enabled online sources so multi-source setups don't starve.
 internal fun searchExtraBudget(queryLength: Int, onlineSources: Int): Int =
     if (queryLength <= 1) onlineSources.coerceIn(2, 4) else (onlineSources * 2).coerceIn(8, 24)
+
+/**
+ * Route enabled sources by the query script:
+ * - Chinese (Han without Kana/Hangul): strictly Simplified/Traditional Chinese (`zh*`) + local only.
+ * - Japanese Kana: `ja*` + `all` + local (falling back to all sources only if none enabled).
+ * - Korean Hangul: `ko*` + `all` + local (falling back to all sources only if none enabled).
+ * - Other (e.g. Latin): all enabled sources.
+ */
+internal fun filterSourcesForQuery(query: String, sources: List<Source>): List<Source> {
+    if (sources.isEmpty()) return emptyList()
+    return when {
+        query.hasHanTitle() -> sources.filter { it.isLocal() || isChineseLanguageTag(it.lang) }
+        query.hasJapaneseKana() -> {
+            val matched = sources.filter {
+                it.isLocal() || it.lang.equals("all", ignoreCase = true) ||
+                    it.lang.lowercase(Locale.ROOT).substringBefore('-').substringBefore('_') == "ja"
+            }
+            if (matched.any { !it.isLocal() }) matched else sources
+        }
+        query.hasKoreanHangul() -> {
+            val matched = sources.filter {
+                it.isLocal() || it.lang.equals("all", ignoreCase = true) ||
+                    it.lang.lowercase(Locale.ROOT).substringBefore('-').substringBefore('_') == "ko"
+            }
+            if (matched.any { !it.isLocal() }) matched else sources
+        }
+        else -> sources
+    }
+}
+
+internal fun orderSourcesForSearch(
+    sources: List<Source>,
+    query: String,
+    pinnedSources: Set<String>,
+    health: SourceSearchHealth,
+    nowMs: Long,
+): List<Source> {
+    val chinese = query.hasHanTitle()
+    return sources.sortedWith(
+        compareBy<Source>(
+            { !it.isLocal() },
+            { health.healthTier(it.id, nowMs) },
+            { "${it.id}" !in pinnedSources },
+            { if (chinese) languagePriority(it.lang) else 0 },
+            { health.latencyBucket(it.id) },
+        ),
+    )
+}
+
+/** Session-scoped health & latency tracker so slow or failing sources don't clog the search queue. */
+internal class SourceSearchHealth {
+    private data class Metrics(
+        val consecutiveFailures: Int = 0,
+        val lastFailureAt: Long = 0L,
+        val emaLatencyMs: Long = DEFAULT_LATENCY_MS,
+    )
+
+    private val bySource = ConcurrentHashMap<Long, Metrics>()
+
+    fun recordSuccess(sourceId: Long, elapsedMs: Long, nowMs: Long = 0L) {
+        val clamped = elapsedMs.coerceIn(50L, 12_000L)
+        bySource.compute(sourceId) { _, prev ->
+            val ema = if (prev == null) clamped else (prev.emaLatencyMs * 3L + clamped) / 4L
+            Metrics(consecutiveFailures = 0, lastFailureAt = 0L, emaLatencyMs = ema)
+        }
+    }
+
+    fun recordFailure(sourceId: Long, nowMs: Long) {
+        bySource.compute(sourceId) { _, prev ->
+            val current = prev ?: Metrics()
+            current.copy(
+                consecutiveFailures = (current.consecutiveFailures + 1).coerceAtMost(10),
+                lastFailureAt = nowMs,
+            )
+        }
+    }
+
+    fun healthTier(sourceId: Long, nowMs: Long): Int {
+        val m = bySource[sourceId] ?: return 0
+        if (m.consecutiveFailures <= 0) return 0
+        val cooledDown = nowMs - m.lastFailureAt >= COOLDOWN_MS
+        if (cooledDown) return 1
+        return if (m.consecutiveFailures >= 2) 2 else 1
+    }
+
+    fun latencyBucket(sourceId: Long): Int {
+        val ms = bySource[sourceId]?.emaLatencyMs ?: DEFAULT_LATENCY_MS
+        return (ms / 500L).toInt()
+    }
+
+    companion object {
+        private const val DEFAULT_LATENCY_MS = 1_500L
+        private const val COOLDOWN_MS = 90_000L
+    }
+}
+
+private val globalSourceSearchHealth = SourceSearchHealth()
 
 enum class SourceFilter {
     All,

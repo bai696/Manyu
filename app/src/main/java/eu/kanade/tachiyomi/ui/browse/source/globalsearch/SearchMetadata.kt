@@ -56,6 +56,12 @@ internal object SearchMetadata {
             .retryOnConnectionFailure(false).followRedirects(false).build()
     }
 
+    /** Local-only Chinese aliases for Han queries: never hits AniList or injects foreign names. */
+    fun resolveChineseOnly(query: String): List<String> {
+        val key = normalizedTitle(query)
+        return local[key].orEmpty().filter { it.hasHanTitle() }
+    }
+
     suspend fun resolve(query: String, remote: Boolean): List<String> {
         val key = normalizedTitle(query)
         local[key]?.let { return it }
@@ -142,11 +148,9 @@ internal fun preferredQuery(query: String, language: String, names: List<String>
 /** Secondary searches run only after the first pass misses, inside the existing shared budget. */
 internal fun fallbackQuery(query: String, primary: String, language: String, names: List<String>): String {
     if (primary != query) return query
-    if (query.hasHanTitle() && language.equals("all", ignoreCase = true)) {
-        val english = preferredQuery(query, "en", names)
-        if (english != query) return english
-    }
-    if (query.hasHanTitle() && language.startsWith("zh", ignoreCase = true)) {
+    if (query.hasHanTitle()) {
+        // For Chinese queries, only fall back between Simplified and Traditional Chinese,
+        // never to English or other foreign languages.
         return alternateWorkQuery(query, "zh-hant") ?: alternateWorkQuery(query, "zh") ?: query
     }
     return query

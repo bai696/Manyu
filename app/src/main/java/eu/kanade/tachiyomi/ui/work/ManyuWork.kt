@@ -4,6 +4,7 @@ import com.ibm.icu.text.Transliterator
 import tachiyomi.domain.manga.model.Manga
 import java.text.Normalizer
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 internal data class WorkVariant(val sourceId: Long, val sourceName: String, val language: String, val manga: Manga) {
     val key get() = Triple(sourceId, manga.url, manga.id)
@@ -56,15 +57,87 @@ private fun foldLatinAccents(value: String): String {
     return Normalizer.normalize(out, Normalizer.Form.NFC)
 }
 private val unknownCredits = setOf("", "unknown", "n a", "未知", "不详", "佚名", "anonymous")
+private val normalizedWordsCache = ConcurrentHashMap<String, String>()
+private const val NORMALIZED_CACHE_LIMIT = 2048
 
-internal fun normalizedWords(value: String): String {
-    val compat = Normalizer.normalize(value, Normalizer.Form.NFKC)
-    val folded = requireNotNull(katakanaToHiragana.get()).transliterate(foldLatinAccents(compat))
-    return requireNotNull(traditionalToSimplified.get()).transliterate(folded)
-        .lowercase(Locale.ROOT).replace(separators, " ").trim()
+// Only strip leading/trailing bracketed catalog/format tags (never derivative markers like 外传/小说).
+private val leadingBracketTag = Regex("^\\s*(?:\\[([^\\]]+)]|【([^】]+)】|\\(([^)]+)\\)|（([^）]+)）)\\s*")
+private val trailingBracketTag = Regex("\\s*(?:\\[([^\\]]+)]|【([^】]+)】|\\(([^)]+)\\)|（([^）]+)）)\\s*$")
+private val catalogNoiseTokens = setOf(
+    "全彩", "彩漫", "彩色", "彩版", "彩页", "黑白",
+    "连载", "连载中", "完结", "已完结", "全集", "全本", "最新",
+    "国漫", "国产", "日漫", "韩漫", "港漫", "台漫", "美漫",
+    "汉化", "官译", "官方", "官方版", "正版", "精校", "条漫", "竖屏",
+    "生肉", "熟肉", "无修", "无删减", "未删减", "修正", "修正版", "高清",
+    "中文", "中文版", "简体", "繁体", "简中", "繁中", "国语",
+    "full", "color", "colored", "official", "uncensored", "raw", "chinese", "hd",
+)
+
+private fun isCatalogNoiseTag(rawTag: String): Boolean {
+    val words = normalizedWords(rawTag)
+    if (words.isEmpty()) return false
+    if (words in catalogNoiseTokens) return true
+    val parts = words.split(' ').filter { it.isNotEmpty() }
+    if (parts.isNotEmpty() && parts.all { it in catalogNoiseTokens }) return true
+    // Handle unspaced compound Chinese tags like "全彩无修" or "高清汉化".
+    val compact = words.replace(" ", "")
+    var pos = 0
+    while (pos < compact.length) {
+        val matched = catalogNoiseTokens.firstOrNull { token ->
+            token.length >= 2 && compact.startsWith(token, pos)
+        } ?: return false
+        pos += matched.length
+    }
+    return pos == compact.length
 }
 
-internal fun normalizedTitle(value: String): String = normalizedWords(value).replace(" ", "")
+internal fun stripCatalogTags(value: String): String {
+    var current = value.trim()
+    while (current.isNotEmpty()) {
+        val lead = leadingBracketTag.find(current)
+        if (lead != null) {
+            val tag = lead.groupValues.drop(1).firstOrNull { it.isNotEmpty() }.orEmpty()
+            val remainder = current.substring(lead.range.last + 1).trim()
+            if (remainder.isNotEmpty() && isCatalogNoiseTag(tag)) {
+                current = remainder
+                continue
+            }
+        }
+        val trail = trailingBracketTag.find(current)
+        if (trail != null) {
+            val tag = trail.groupValues.drop(1).firstOrNull { it.isNotEmpty() }.orEmpty()
+            val remainder = current.substring(0, trail.range.first).trim()
+            if (remainder.isNotEmpty() && isCatalogNoiseTag(tag)) {
+                current = remainder
+                continue
+            }
+        }
+        break
+    }
+    return current
+}
+
+internal fun normalizedWords(value: String): String {
+    if (value.isEmpty()) return ""
+    if (value.length <= 200) {
+        normalizedWordsCache[value]?.let { return it }
+    }
+    val compat = Normalizer.normalize(value, Normalizer.Form.NFKC)
+    val folded = requireNotNull(katakanaToHiragana.get()).transliterate(foldLatinAccents(compat))
+    val result = requireNotNull(traditionalToSimplified.get()).transliterate(folded)
+        .lowercase(Locale.ROOT).replace(separators, " ").trim()
+    if (value.length <= 200) {
+        if (normalizedWordsCache.size >= NORMALIZED_CACHE_LIMIT) {
+            normalizedWordsCache.clear()
+        }
+        normalizedWordsCache[value] = result
+    }
+    return result
+}
+
+internal fun normalizedTitleWords(value: String): String = normalizedWords(stripCatalogTags(value))
+
+internal fun normalizedTitle(value: String): String = normalizedTitleWords(value).replace(" ", "")
 
 /** 字符按顺序出现即可（允许中间夹字）：让「转生成史莱姆」也能命中「关于我转生后成为史莱姆的那件事」。 */
 internal fun isOrderedSubsequence(needle: String, haystack: String): Boolean {
@@ -146,12 +219,20 @@ private fun String?.creditKey(): String? = this?.let(::normalizedWords)
     ?.takeUnless { it in unknownCredits }
     ?.let { creditAliases[it] ?: it }
 
-internal fun WorkVariant.isChinese(): Boolean = language.lowercase(Locale.ROOT).replace('_', '-')
-    .let { it == "zh" || it.startsWith("zh-") }
+internal fun isChineseLanguageTag(language: String): Boolean =
+    language.lowercase(Locale.ROOT).replace('_', '-').let { it == "zh" || it.startsWith("zh-") }
+
+internal fun WorkVariant.isChinese(): Boolean = isChineseLanguageTag(language)
 
 /** Title script is a display hint only. Never infer chapter language or identity from it. */
 internal fun String.hasHanTitle(): Boolean = any { it in '一'..'鿿' } &&
     none { it in 'ぁ'..'ヿ' || it in '가'..'힣' }
+
+internal fun String.hasJapaneseKana(): Boolean = any { it in 'ぁ'..'ヿ' || it in '\uFF66'..'\uFF9F' }
+
+internal fun String.hasKoreanHangul(): Boolean = any {
+    it in '가'..'힣' || it in '\u1100'..'\u11FF' || it in '\u3130'..'\u318F'
+}
 
 internal fun languagePriority(language: String): Int {
     val tag = language.lowercase(Locale.ROOT).replace('_', '-')

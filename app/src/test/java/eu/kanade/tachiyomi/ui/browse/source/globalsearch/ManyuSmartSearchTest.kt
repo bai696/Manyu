@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.ui.browse.source.globalsearch
 
+import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
@@ -7,6 +8,9 @@ import eu.kanade.tachiyomi.ui.work.ManyuWork
 import eu.kanade.tachiyomi.ui.work.WorkVariant
 import eu.kanade.tachiyomi.ui.work.chapterCountKey
 import eu.kanade.tachiyomi.ui.work.canSelectInitialEdition
+import eu.kanade.tachiyomi.ui.work.stripCatalogTags
+import io.mockk.every
+import io.mockk.mockk
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -15,6 +19,7 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import tachiyomi.domain.manga.model.Manga
+import tachiyomi.source.local.LocalSource
 
 class ManyuSmartSearchTest {
     private fun item(name: String) = SManga.create().apply { title = name; url = "/$name" }
@@ -52,7 +57,7 @@ class ManyuSmartSearchTest {
         // A Latin alias is no longer an exact match for a Chinese query: the Chinese
         // side story is probed before the English edition.
         assertEquals(1, hits.single { it.work.representative == en }.relevance)
-        assertEquals(listOf(cn, tw, other), chapterProbeTargets(hits, emptySet(), emptyMap(), false))
+        assertEquals(listOf(cn, tw, other, en), chapterProbeTargets(hits, emptySet(), emptyMap(), false))
         val counts = listOf(en, cn, tw, other).zip(listOf(700, 500, 600, 800)).associate { (v, n) -> v.chapterCountKey to n }
         val rows = catalogRows(hits, counts)
         assertEquals(listOf(cn, tw), rows.best.map { it.representative })
@@ -99,29 +104,143 @@ class ManyuSmartSearchTest {
     }
 
     @Test
-    fun multilingualLookupDoesNotStopAtAnEnglishAliasOrDuplicateRequests() = runBlocking {
-        val q = "一人之下"
-        val names = SearchMetadata.resolve(q, false)
-        val fallback = fallbackQuery(q, q, "all", names)
+    fun chineseFallbackUsesTraditionalBeforeExtraPrimaryPagesAndNeverFallsBackToEnglish() = runBlocking {
+        val outcast = "一人之下"
+        val outcastNames = SearchMetadata.resolveChineseOnly(outcast)
+        assertTrue(outcastNames.all { it != "The Outcast" && it != "Yi Ren Zhi Xia" })
+        assertEquals(outcast, fallbackQuery(outcast, outcast, "all", SearchMetadata.resolve(outcast, false)))
+
+        val titan = "进击的巨人"
+        val tradTitan = fallbackQuery(titan, titan, "zh", emptyList())
+        assertEquals("進擊的巨人", tradTitan)
+        assertEquals("進擊的巨人", fallbackQuery(titan, titan, "all", SearchMetadata.resolve(titan, false)))
+
+        // When Simplified page 1 returns unrelated results with hasNextPage = true, try Traditional
+        // page 1 before spending budget on Simplified page 2.
         val calls = mutableListOf<Pair<String, Int>>()
-        val hits = collectSearchPages(q, q, names, SearchBudget(), fallback, true) { text, page ->
+        val hits = collectSearchPages(titan, titan, emptyList(), SearchBudget(), tradTitan, preferHan = true) { text, page ->
             calls.add(text to page)
-            MangasPage(listOf(item(if (page == 1) "The Outcast" else q)), true)
+            if (text == titan) {
+                MangasPage(listOf(item("无关作品$page")), hasNextPage = true)
+            } else {
+                MangasPage(listOf(item(tradTitan)), hasNextPage = false)
+            }
         }
-        assertEquals(listOf(q to 1, q to 2), calls)
-        assertEquals(q, hits.titles.first().title)
-        calls.clear()
-        collectSearchPages(q, q, names, SearchBudget(), fallback, true) { text, page ->
-            calls.add(text to page)
-            MangasPage(if (text == q) emptyList() else listOf(item(text)), text != q)
+        assertEquals(listOf(titan to 1, tradTitan to 1), calls)
+        assertEquals(tradTitan, hits.titles.first().title)
+    }
+
+    @Test
+    fun chineseQueriesStrictlyFilterToSimplifiedAndTraditionalSources() {
+        fun fakeSource(id: Long, lang: String): Source = mockk<Source>().apply {
+            every { this@apply.id } returns id
+            every { this@apply.lang } returns lang
+            every { this@apply.name } returns "S$id-$lang"
         }
-        assertEquals(listOf(q to 1, "The Outcast" to 1), calls)
-        calls.clear()
-        collectSearchPages(q, q, names, SearchBudget(), fallback, true) { text, page ->
-            calls.add(text to page)
-            MangasPage(listOf(item("The Outcast")), false)
+        val local = fakeSource(LocalSource.ID, "other")
+        val zh = fakeSource(1L, "zh")
+        val zhHans = fakeSource(2L, "zh-Hans")
+        val zhHant = fakeSource(3L, "zh-Hant")
+        val zhTw = fakeSource(4L, "zh_TW")
+        val all = fakeSource(5L, "all")
+        val en = fakeSource(6L, "en")
+        val ja = fakeSource(7L, "ja")
+        val ko = fakeSource(8L, "ko")
+        val sources = listOf(local, zh, zhHans, zhHant, zhTw, all, en, ja, ko)
+
+        assertEquals(
+            listOf(local, zh, zhHans, zhHant, zhTw),
+            filterSourcesForQuery("鬼灭之刃", sources),
+        )
+        assertEquals(
+            listOf(local, zh, zhHans, zhHant, zhTw),
+            filterSourcesForQuery("鬼滅之刃", sources),
+        )
+        assertEquals(
+            listOf(local, all, ja),
+            filterSourcesForQuery("ワンピース", sources),
+        )
+        assertEquals(
+            listOf(local, all, ko),
+            filterSourcesForQuery("나 혼자만 레벨업", sources),
+        )
+        assertEquals(sources, filterSourcesForQuery("One Piece", sources))
+    }
+
+    @Test
+    fun sourceHealthDeprioritizesFailingAndSlowSources() {
+        fun fakeSource(id: Long, lang: String = "zh"): Source = mockk<Source>().apply {
+            every { this@apply.id } returns id
+            every { this@apply.lang } returns lang
+            every { this@apply.name } returns "S$id"
         }
-        assertEquals(listOf(q to 1), calls)
+        val dead = fakeSource(1L, "zh")
+        val slow = fakeSource(2L, "zh")
+        val fast = fakeSource(3L, "zh")
+        val local = fakeSource(LocalSource.ID, "other")
+        val health = SourceSearchHealth()
+        health.recordFailure(dead.id, nowMs = 10_000L)
+        health.recordFailure(dead.id, nowMs = 15_000L)
+        health.recordSuccess(slow.id, elapsedMs = 4_500L, nowMs = 15_000L)
+        health.recordSuccess(fast.id, elapsedMs = 250L, nowMs = 15_000L)
+
+        val ordered = orderSourcesForSearch(
+            sources = listOf(dead, slow, fast, local),
+            query = "海贼王",
+            pinnedSources = emptySet(),
+            health = health,
+            nowMs = 20_000L,
+        )
+        assertEquals(listOf(local, fast, slow, dead), ordered)
+    }
+
+    @Test
+    fun broadShortQueryAndUnrelatedPagesStopExtraPagination() = runBlocking {
+        // Broad 2-char query with >= 4 relevant hits on page 1 stops without fetching page 2.
+        val broadCalls = mutableListOf<Int>()
+        collectSearchPages("转生", "转生", emptyList(), SearchBudget()) { _, page ->
+            broadCalls.add(page)
+            MangasPage((1..5).map { item("转生冒险$it") }, hasNextPage = true)
+        }
+        assertEquals(listOf(1), broadCalls)
+
+        // Two consecutive unrelated pages skip page 3.
+        val noisyCalls = mutableListOf<Int>()
+        collectSearchPages("绝世神作", "绝世神作", emptyList(), SearchBudget()) { _, page ->
+            noisyCalls.add(page)
+            MangasPage(listOf(item("完全无关第${page}页")), hasNextPage = true)
+        }
+        assertEquals(listOf(1, 2), noisyCalls)
+    }
+
+    @Test
+    fun catalogNoiseTagsAreStrippedWithoutDroppingDerivativeMarkers() {
+        assertEquals("一人之下", stripCatalogTags("[全彩] 一人之下（连载中）"))
+        assertEquals("鬼灭之刃", stripCatalogTags("【國漫】鬼灭之刃 [高清無修]"))
+        assertEquals("一人之下（外传）", stripCatalogTags("一人之下（外传）"))
+        assertEquals("小辣椒与萝卜头 (Pepper&Carrot)", stripCatalogTags("小辣椒与萝卜头 (Pepper&Carrot)"))
+
+        val tagged = variant(1, "[全彩] 一人之下（连载中）", null).copy(language = "zh")
+        val sideStory = variant(2, "【连载】一人之下（外传）", null).copy(language = "zh")
+        val hits = rankSearchWorks("一人之下", listOf(sideStory, tagged))
+        assertEquals(0, hits.single { it.work.representative == tagged }.relevance)
+        assertEquals(1, hits.single { it.work.representative == sideStory }.relevance)
+    }
+
+    @Test
+    fun chapterProbeAppliesPerTitleQuotaAndUnblocksBeforeSettled() {
+        val sameTitle = (1L..6L).map {
+            SearchWork(ManyuWork(listOf(variant(it, "海贼王", null).copy(language = "zh"))), 0)
+        }
+        val other1 = SearchWork(ManyuWork(listOf(variant(7L, "海贼王 番外", null).copy(language = "zh"))), 1)
+        val other2 = SearchWork(ManyuWork(listOf(variant(8L, "航海王剧场版", null).copy(language = "zh"))), 1)
+
+        // Pre-settled allows 6 targets, and caps duplicate same-title cards at 3 in pass 1 so other works get probed.
+        val targets = chapterProbeTargets(sameTitle + other1 + other2, emptySet(), emptyMap(), settled = false)
+        assertEquals(6, targets.size)
+        assertTrue(other1.work.representative in targets)
+        assertTrue(other2.work.representative in targets)
+        assertEquals(listOf(1L, 2L, 3L, 7L, 8L), targets.take(5).map { it.sourceId })
     }
 
     @Test

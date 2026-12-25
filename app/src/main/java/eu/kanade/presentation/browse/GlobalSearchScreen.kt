@@ -205,16 +205,29 @@ internal fun GlobalSearchScreen(
                     TextButton(onClick = { onSearch(state.submittedQuery) }) { Text("部分结果未加载，点击重试") }
                 }
                 item {
-                    ManyuSearchResults(state.submittedQuery, hits, onClickItem, chapterCounts)
+                    ManyuSearchResults(
+                        query = state.submittedQuery,
+                        results = hits,
+                        onOpen = onClickItem,
+                        chapterCounts = chapterCounts,
+                        searching = searching || ranking,
+                    )
                 }
             } else if (!searching && !ranking && state.submittedQuery.isNotEmpty()) {
                 item {
-                    ManyuEmptyState(
-                        "暂无搜索结果",
-                        if (failed) "部分搜索未完成，请重试或换一个作品名。" else "请换一个作品名重试。",
-                        action = "重试".takeIf { failed },
-                        onAction = { onSearch(state.submittedQuery) },
-                    )
+                    if (state.missingChineseSources) {
+                        ManyuEmptyState(
+                            "未启用中文图源",
+                            "搜索中文时仅查询简体或繁体中文图源，请先在「来源」中启用中文图源。",
+                        )
+                    } else {
+                        ManyuEmptyState(
+                            "暂无搜索结果",
+                            if (failed) "部分搜索未完成，请重试或换一个作品名。" else "请换一个作品名重试。",
+                            action = "重试".takeIf { failed },
+                            onAction = { onSearch(state.submittedQuery) },
+                        )
+                    }
                 }
             }
         }

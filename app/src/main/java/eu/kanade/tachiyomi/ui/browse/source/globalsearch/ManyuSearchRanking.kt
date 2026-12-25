@@ -11,7 +11,7 @@ import eu.kanade.tachiyomi.ui.work.readingPriority
 import eu.kanade.tachiyomi.ui.work.isOrderedSubsequence
 import eu.kanade.tachiyomi.ui.work.matchSpan
 import eu.kanade.tachiyomi.ui.work.normalizedTitle
-import eu.kanade.tachiyomi.ui.work.normalizedWords
+import eu.kanade.tachiyomi.ui.work.normalizedTitleWords
 import eu.kanade.tachiyomi.ui.work.titleKey
 import eu.kanade.tachiyomi.ui.work.rankingAliases
 import tachiyomi.domain.manga.model.Manga
@@ -25,8 +25,8 @@ internal data class SearchWork(val work: ManyuWork, val relevance: Int)
 internal fun rankSearchWorks(query: String, variants: List<WorkVariant>, aliases: List<String> = emptyList()): List<SearchWork> {
     val exact = (aliases + query).mapTo(hashSetOf(), ::titleKey)
     val normalized = normalizedTitle(query)
-    val relatedAliases = (rankingAliases(query) + aliases.map(::normalizedWords)).filter(String::isNotBlank).distinct()
-    val terms = normalizedWords(query).split(' ').filter { it.isNotEmpty() }
+    val relatedAliases = (rankingAliases(query) + aliases.map(::normalizedTitleWords)).filter(String::isNotBlank).distinct()
+    val terms = normalizedTitleWords(query).split(' ').filter { it.isNotEmpty() }
     // The ordered-subsequence rule is for unspaced CJK queries only: applied to Latin it makes
     // "man" match "Batman" (m-a-n in order) and drags unrelated titles into 相关作品.
     val subsequenceQuery = normalized.any { it.code >= 128 }
@@ -35,7 +35,7 @@ internal fun rankSearchWorks(query: String, variants: List<WorkVariant>, aliases
     val hanQuery = query.hasHanTitle()
     fun relevance(title: String): Int {
         val key = normalizedTitle(title)
-        val words = normalizedWords(title)
+        val words = normalizedTitleWords(title)
         return when {
             normalized.isEmpty() -> 4
             titleKey(title) in exact -> if (hanQuery && !title.hasHanTitle()) 1 else 0
@@ -135,24 +135,74 @@ internal fun catalogRows(
 }
 
 // Check one edition per card before spending the rest of the budget on alternatives.
-// Reserve slots for late arrivals. Each confirmed empty result can fund one replacement.
+// Reserve slots for late arrivals without stalling while a slow source finishes.
+// Apply a per-title quota so unmerged duplicate cards of one popular title do not starve other works.
 internal fun chapterProbeTargets(
     hits: List<SearchWork>,
     attempted: Set<String>,
     counts: Map<String, Int>,
     settled: Boolean,
 ): List<WorkVariant> {
-    val limit = if (settled) 12 + counts.values.count { it == 0 }.coerceAtMost(6) else 3
+    val emptyCount = counts.values.count { it == 0 }
+    val limit = if (settled) {
+        12 + emptyCount.coerceAtMost(6)
+    } else {
+        6 + emptyCount.coerceAtMost(4)
+    }
     if (attempted.size >= limit) return emptyList()
-    val candidates = hits.filter { it.relevance <= 3 }.sortedBy { it.relevance }.map { hit ->
+    val remaining = limit - attempted.size
+
+    val relevantHits = hits.filter { it.relevance <= 3 }.sortedBy { it.relevance }
+    val candidatesPerHit = relevantHits.map { hit ->
         // A faster foreign catalog must not suppress a later Chinese edition.
         val best = hit.availablePriority(counts) ?: Int.MAX_VALUE
-        hit.work.variants.filter { it.readingPriority() < best && it.chapterCountKey !in counts }
+        hit to hit.work.variants
+            .filter { it.readingPriority() < best && it.chapterCountKey !in counts }
             .sortedBy { it.readingPriority() }
     }
-    return (0..2).asSequence().flatMap { index -> candidates.asSequence().mapNotNull { it.getOrNull(index) } }
-        .filter { it.chapterCountKey !in attempted && it.chapterCountKey !in counts }
-        .distinctBy { it.chapterCountKey }.take(limit - attempted.size).toList()
+
+    val confirmedByTitle = hashMapOf<String, Int>()
+    val activeByTitle = hashMapOf<String, Int>()
+    for (hit in relevantHits) {
+        val tKey = titleKey(hit.work.representative.manga.title)
+        if (tKey.isEmpty()) continue
+        val count = hit.catalogCount(counts)
+        if (count != null && count > 0) {
+            confirmedByTitle[tKey] = (confirmedByTitle[tKey] ?: 0) + 1
+        } else if (hit.work.variants.any { it.chapterCountKey in attempted && counts[it.chapterCountKey] != 0 }) {
+            activeByTitle[tKey] = (activeByTitle[tKey] ?: 0) + 1
+        }
+    }
+
+    val prioritized = ArrayList<WorkVariant>(remaining)
+    val overflow = ArrayList<WorkVariant>()
+    val seen = HashSet<String>(attempted)
+
+    for (index in 0..2) {
+        for ((hit, variants) in candidatesPerHit) {
+            val variant = variants.getOrNull(index) ?: continue
+            val key = variant.chapterCountKey
+            if (key in seen || key in counts) continue
+            val tKey = titleKey(hit.work.representative.manga.title)
+            val confirmed = confirmedByTitle[tKey] ?: 0
+            val active = activeByTitle[tKey] ?: 0
+            if (tKey.isNotEmpty() && (confirmed >= 2 || confirmed + active >= 3)) {
+                overflow.add(variant)
+            } else {
+                seen.add(key)
+                if (tKey.isNotEmpty()) activeByTitle[tKey] = active + 1
+                prioritized.add(variant)
+                if (prioritized.size >= remaining) return prioritized
+            }
+        }
+    }
+    for (variant in overflow) {
+        if (prioritized.size >= remaining) break
+        if (seen.add(variant.chapterCountKey)) {
+            prioritized.add(variant)
+        }
+    }
+    return prioritized
 }
 
 private val termRegexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()

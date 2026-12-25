@@ -57,12 +57,21 @@ internal object ManyuChapterCounts {
     private val slots = Semaphore(4)
     private val locks = Array(32) { Mutex() }
 
+    private const val POSITIVE_TTL_NS = 300_000_000_000L
+    private const val EMPTY_TTL_NS = 60_000_000_000L
+
     @Synchronized
     fun known(variant: WorkVariant, source: Source? = null): CatalogSummary? {
         val entry = cache[variant.chapterCountKey] ?: return null
         if (source != null && source !== entry.source) return null
-        if (System.nanoTime() - entry.created > 300_000_000_000L) return null
+        val ttl = if (entry.summary.count > 0) POSITIVE_TTL_NS else EMPTY_TTL_NS
+        if (System.nanoTime() - entry.created > ttl) return null
         return entry.summary
+    }
+
+    @Synchronized
+    fun clearEmpty() {
+        cache.entries.removeAll { it.value.summary.count == 0 }
     }
 
     @Synchronized
@@ -79,6 +88,7 @@ internal object ManyuChapterCounts {
     } catch (e: CancellationException) {
         throw e
     } catch (_: tachiyomi.domain.chapter.model.NoChaptersException) {
+        store(source, variant, CatalogSummary(count = 0, consecutive = 0, opening = null, uniqueStart = false))
         0
     } catch (_: Exception) {
         null
@@ -99,7 +109,7 @@ internal object ManyuChapterCounts {
             )
             if (update.manga.url != variant.manga.url) return@withLock null
             val summary = summarizeCatalog(variant.manga.title, update.chapters)
-            if (summary.count > 0) store(source, variant, summary)
+            store(source, variant, summary)
             summary
         }
     }
