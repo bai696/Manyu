@@ -55,8 +55,8 @@ android {
     defaultConfig {
         applicationId = "local.manyu.reader"
 
-        versionCode = 54
-        versionName = "0.2.0-v8.2"
+        versionCode = 55
+        versionName = "0.2.0-v8.4"
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
         buildConfigField("boolean", "UPDATER_ENABLED", "false")

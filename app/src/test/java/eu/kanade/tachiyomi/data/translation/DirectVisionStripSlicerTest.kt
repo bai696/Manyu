@@ -192,5 +192,22 @@ class DirectVisionStripSlicerTest {
         assertEquals(DirectVisionStripSlicer.MAX_MERGED_GROUPS, merged["groups"]!!.jsonArray.size)
         assertEquals("true", merged["partial"]?.jsonPrimitive?.content)
         assertTrue(merged["names"]!!.jsonArray.isEmpty(), "truncated partial page must not commit partial names")
+
+        // Decode error on any slice forces partial=true even when few bubbles were merged
+        val partialOnDecodeErr = json.parseToJsonElement(
+            DirectVisionStripSlicer.mergeSliceReplies(
+                slices = listOf(DirectVisionStripSlicer.SliceReply(0, 1600, 800, 1600, makeSlice(0, 2))),
+                rawW = 800,
+                rawH = 3200,
+                targetW = 800,
+                targetH = 3200,
+                imageHash = sampleHash,
+                model = OfflineFreeVisionEngine.MODEL_ID,
+                regionSource = RtDetrComicDetector.SOURCE_ID,
+                hasMemory = false,
+                forcePartial = true,
+            ),
+        ).jsonObject
+        assertEquals("true", partialOnDecodeErr["partial"]?.jsonPrimitive?.content)
     }
 }

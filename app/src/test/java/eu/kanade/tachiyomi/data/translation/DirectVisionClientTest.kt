@@ -291,13 +291,13 @@ class DirectVisionClientTest {
         assertTrue(ex429.rateLimited)
         assertEquals(7000L, ex429.retryAfterMs)
 
-        // 503 retryable
+        // 503 must NOT auto-retry (upstream relay may have already processed/billed)
         statusCode.set(503)
         val ex503 = assertThrows(DirectVisionException::class.java) {
             runBlocking { client.translatePage(cfg, "IMG", 1000, 1000, sampleHash, null) }
         }
         assertEquals(503, ex503.httpStatus)
-        assertTrue(ex503.retryable)
+        assertFalse(ex503.retryable)
 
         // 504 gateway timeout must NOT auto-retry (upstream may already have billed)
         statusCode.set(504)

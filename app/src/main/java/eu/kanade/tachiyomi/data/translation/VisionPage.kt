@@ -101,6 +101,7 @@ internal object VisionPage {
     }
 
     @Volatile private var revision = 0L
+    @Volatile private var cacheEpoch = 0L
     @Volatile private var loaded = false
     @Volatile private var persisted = false
 
@@ -256,6 +257,7 @@ internal object VisionPage {
         val sampleSize = if (rawW > 1440) 2 else 1
         val collected = mutableListOf<DirectVisionStripSlicer.SliceReply>()
         var anyRegionsFound = false
+        var anyDecodeError = false
         var regionSource = RtDetrComicDetector.SOURCE_ID
 
         try {
@@ -274,7 +276,11 @@ internal object VisionPage {
                     }
                     val sliceBmp = runCatching {
                         decoder.decodeRegion(Rect(0, y0, rawW, y1), opts)
-                    }.getOrNull() ?: return@withLock null
+                    }.getOrNull()
+                    if (sliceBmp == null) {
+                        anyDecodeError = true
+                        return@withLock null
+                    }
                     try {
                         val sw = sliceBmp.width
                         val sh = sliceBmp.height
@@ -331,6 +337,9 @@ internal object VisionPage {
         }
 
         if (collected.isEmpty()) {
+            if (anyDecodeError && !anyRegionsFound) {
+                throw DirectVisionException("条漫解码", "条漫切片解码失败，请重试")
+            }
             if (anyRegionsFound) {
                 throw DirectVisionException("结果校验", "本页没有识别到可译文字")
             }
@@ -347,6 +356,7 @@ internal object VisionPage {
             model = cfg.normalized().model,
             regionSource = regionSource,
             hasMemory = hasMemory,
+            forcePartial = anyDecodeError,
         )
     }
 
@@ -379,6 +389,7 @@ internal object VisionPage {
 
         val sampleSize = if (rawW > 1440) 2 else 1
         val collected = mutableListOf<DirectVisionStripSlicer.SliceReply>()
+        var anyDecodeError = false
         try {
             for ((idx, range) in slices.withIndex()) {
                 currentCoroutineContext().ensureActive()
@@ -394,7 +405,11 @@ internal object VisionPage {
                     }
                     val sliceBmp = runCatching {
                         decoder.decodeRegion(Rect(0, y0, rawW, y1), opts)
-                    }.getOrNull() ?: return@withLock null
+                    }.getOrNull()
+                    if (sliceBmp == null) {
+                        anyDecodeError = true
+                        return@withLock null
+                    }
                     try {
                         val sw = sliceBmp.width
                         val sh = sliceBmp.height
@@ -433,6 +448,9 @@ internal object VisionPage {
         }
 
         if (collected.isEmpty()) {
+            if (anyDecodeError) {
+                throw DirectVisionException("离线条漫", "条漫切片解码失败，请重试")
+            }
             throw DirectVisionException("离线翻译", "本页没有识别到可译文字")
         }
 
@@ -446,6 +464,7 @@ internal object VisionPage {
             model = OfflineFreeVisionEngine.MODEL_ID,
             regionSource = RtDetrComicDetector.SOURCE_ID,
             hasMemory = false,
+            forcePartial = anyDecodeError,
         )
     }
 
@@ -667,6 +686,7 @@ internal object VisionPage {
         prefs: SharedPreferences,
         mangaId: Long? = null,
     ): Int {
+        cacheEpoch++
         var deleted = 0
         if (mangaId == null) {
             for (dir in listOf(durableDir, cacheDir)) {
@@ -858,6 +878,7 @@ internal object VisionPage {
         fresh: Boolean = false, beforeCommit: suspend () -> Unit = {}, phase: (String) -> Unit,
     ): Boolean = guarded(page) {
         val requestRevision = revision
+        val startCacheEpoch = cacheEpoch
         if (automatic && (!allowed() || hidden(a, page) || page.visionLayer.value.plan != null)) return@guarded false
         val mangaId = page.chapter.chapter.mangaId
         val memory = VisionNames(a, mangaId)
@@ -1135,7 +1156,8 @@ internal object VisionPage {
                 if (learning && reply.optInt("namesVersion") != 1) {
                     error("请使用自动译名版电脑助手")
                 }
-                if (!cached && !reply.optBoolean("partial")) {
+                val cacheClearedMidFlight = cacheEpoch != startCacheEpoch
+                if (!cached && !reply.optBoolean("partial") && !cacheClearedMidFlight) {
                     if (learning) {
                         phase("保存译名")
                         memory.record(reply, profile.terms.toMap())
@@ -1145,7 +1167,7 @@ internal object VisionPage {
                     file = primary
                     file.writeAtomically { it.write(reply.toString().toByteArray()) }
                     if (visionTarget is VisionTarget.PcAssistant) ticket.delete()
-                } else if (cached) keep(a, file)
+                } else if (cached && !cacheClearedMidFlight) keep(a, file)
                 if (learning && !reply.optBoolean("partial")) {
                     memory.rememberScene(chapterId, page.index, groups, page.chapter.chapter.chapterNumber.toFloat())
                 }
@@ -1159,9 +1181,10 @@ internal object VisionPage {
                 }
                 val review = reply.optBoolean("partial") || (reply.optJSONArray("review")?.length() ?: 0) > 0 ||
                     (learning && memory.missingMention(groups, profile))
-                PageResult(result, cached, file.name.takeUnless { reply.optBoolean("partial") }, review)
+                PageResult(result, cached, file.name.takeUnless { reply.optBoolean("partial") || cacheClearedMidFlight }, review)
             }
         } ?: return@guarded false
+        if (cacheEpoch != startCacheEpoch) return@guarded cached
         if (automatic && hidden(a, page)) return@guarded cached
         if (savedFile != null) selection(a).edit().putString(slot(page), savedFile).apply()
         page.visionLayer.value = VisionLayer(plan)
@@ -1479,30 +1502,35 @@ internal object VisionPage {
             }
         }
         refreshCacheStats()
-        clearMangaCacheBtn.setOnClickListener {
-            clearMangaCacheBtn.isEnabled = false
-            a.lifecycleScope.launch {
-                val count = withContext(Dispatchers.IO) { clearTranslationCache(a, mangaId = mangaId) }
-                page.chapter.pages?.forEach { p -> p.visionLayer.value = VisionLayer() }
-                refreshCacheStats()
-                if (!a.isDestroyed) {
-                    note("已清理本作译文缓存（删除 $count 个文件，已保留固定译名与人物记忆）")
-                    clearMangaCacheBtn.isEnabled = true
-                }
+        fun confirmAndClearCache(targetMangaId: Long?, button: android.widget.Button) {
+            val title = if (targetMangaId == null) "确认清理全部译文缓存？" else "确认清理本作译文缓存？"
+            val message = if (targetMangaId == null) {
+                "将删除所有作品的已缓存页面译文，并停止当前进行中的翻译任务；固定译名与人物记忆会完整保留。"
+            } else {
+                "将删除当前作品的已缓存页面译文，并停止当前进行中的翻译任务；固定译名与人物记忆会完整保留。"
             }
-        }
-        clearAllCacheBtn.setOnClickListener {
-            clearAllCacheBtn.isEnabled = false
-            a.lifecycleScope.launch {
-                val count = withContext(Dispatchers.IO) { clearTranslationCache(a, mangaId = null) }
-                page.chapter.pages?.forEach { p -> p.visionLayer.value = VisionLayer() }
-                refreshCacheStats()
-                if (!a.isDestroyed) {
-                    note("已清理全部译文缓存（删除 $count 个文件，已保留固定译名与人物记忆）")
-                    clearAllCacheBtn.isEnabled = true
+            AlertDialog.Builder(a)
+                .setTitle(title)
+                .setMessage(message)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认清理") { _, _ ->
+                    button.isEnabled = false
+                    active?.cancel()
+                    a.lifecycleScope.launch {
+                        val count = withContext(Dispatchers.IO) { clearTranslationCache(a, mangaId = targetMangaId) }
+                        page.chapter.pages?.forEach { p -> p.visionLayer.value = VisionLayer() }
+                        refreshCacheStats()
+                        if (!a.isDestroyed) {
+                            val scopeLabel = if (targetMangaId == null) "全部" else "本作"
+                            note("已清理${scopeLabel}译文缓存（删除 $count 个文件，已保留固定译名与人物记忆）")
+                            button.isEnabled = true
+                        }
+                    }
                 }
-            }
+                .show()
         }
+        clearMangaCacheBtn.setOnClickListener { confirmAndClearCache(mangaId, clearMangaCacheBtn) }
+        clearAllCacheBtn.setOnClickListener { confirmAndClearCache(null, clearAllCacheBtn) }
 
         ping.setOnClickListener {
             val address = ip.text.toString().trim()

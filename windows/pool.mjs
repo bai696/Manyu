@@ -20,7 +20,21 @@ export class PagePool {
       return same.promise
     }
     if(this.cooldown) return Promise.resolve(this.limited())
-    if(this.queue.length>=4) return Promise.resolve({error:'预翻译队列已满，请稍后继续'})
+    if(this.queue.length>=4){
+      if(priority){
+        let evictIndex=-1
+        for(let i=this.queue.length-1;i>=0;i--){
+          if(!this.queue[i].priority){evictIndex=i;break}
+        }
+        if(evictIndex<0) return Promise.resolve({error:'预翻译队列已满，请稍后继续'})
+        const [evicted]=this.queue.splice(evictIndex,1)
+        clearTimeout(evicted.timer)
+        this.jobs.delete(evicted.key)
+        evicted.resolve({error:'预翻译队列已满，已让位于当前阅读页'})
+      }else{
+        return Promise.resolve({error:'预翻译队列已满，请稍后继续'})
+      }
+    }
     let resolve
     const promise=new Promise(done=>{resolve=done})
     const job={key,priority,run,resolve,promise}

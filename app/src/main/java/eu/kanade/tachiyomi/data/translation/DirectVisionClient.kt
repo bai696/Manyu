@@ -459,9 +459,9 @@ internal class DirectVisionClient(
             )
             502, 503 -> throw DirectVisionException(
                 phase = "云端请求",
-                userMessage = "API 服务端暂不可用（HTTP ${reply.code}）",
+                userMessage = "API 服务端暂不可用（HTTP ${reply.code}，为避免重复扣费已暂停自动重试）",
                 httpStatus = reply.code,
-                retryable = true,
+                retryable = false,
             )
             504 -> throw DirectVisionException(
                 phase = "云端请求",

@@ -78,6 +78,7 @@ internal object DirectVisionStripSlicer {
         model: String,
         regionSource: String,
         hasMemory: Boolean,
+        forcePartial: Boolean = false,
     ): String {
         require(rawW > 0 && rawH > 0 && targetW > 0 && targetH > 0)
         data class MergedGroup(
@@ -93,7 +94,7 @@ internal object DirectVisionStripSlicer {
         val names = mutableListOf<JsonObject>()
         val seenNames = mutableSetOf<Triple<String, String, String>>()
         val pendingObs = mutableListOf<Pair<Pair<Int, Int>, JsonObject>>()
-        var anyPartial = false
+        var anyPartial = forcePartial
 
         for ((sliceIdx, slice) in slices.withIndex()) {
             val obj = runCatching { json.parseToJsonElement(slice.replyJson) as? JsonObject }.getOrNull() ?: continue
