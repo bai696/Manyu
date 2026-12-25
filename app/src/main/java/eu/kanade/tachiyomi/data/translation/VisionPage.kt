@@ -624,6 +624,25 @@ internal object VisionPage {
         }
     }
 
+    internal fun offlineCacheKey(
+        sourceLang: OfflineSourceLang,
+        mangaId: Long,
+        hasTerms: Boolean,
+        visionRevision: String,
+    ): String = if (hasTerms) {
+        "offline-v1-${sourceLang.id}-$mangaId-$visionRevision"
+    } else {
+        "offline-v1-${sourceLang.id}"
+    }
+
+    internal fun offlineRestorePrefixes(
+        mangaId: Long,
+        hasTerms: Boolean,
+        visionRevision: String,
+    ): List<String> = OfflineSourceLang.entries.map { lang ->
+        offlineCacheKey(lang, mangaId, hasTerms, visionRevision)
+    }
+
     // Rebuild only a previously selected page. Never send an image or record memory here.
     suspend fun restore(context: Context, page: ReaderPage) {
         if (page.visionLayer.value.plan != null) return
@@ -644,7 +663,7 @@ internal object VisionPage {
                 val profile = store.load(mangaId)
                 val hasProfile = !profile.isBlank || profile.characterNotes.isNotBlank()
                 val prefixes = if (isOfflineCache) {
-                    OfflineSourceLang.entries.map { "offline-v1-${it.id}" }
+                    offlineRestorePrefixes(mangaId, profile.terms.isNotEmpty(), profile.visionRevision)
                 } else if (learning) {
                     (listOf(profile.visionRevision) + store.compatible(mangaId)).map { "names-v1-$mangaId-$it" }
                 } else {
@@ -758,7 +777,8 @@ internal object VisionPage {
                 val hasProfile = !profile.isBlank || profile.characterNotes.isNotBlank()
                 val directWithProfileOnly = !learning && visionTarget is VisionTarget.DirectApi && hasProfile
                 val key = when {
-                    visionTarget is VisionTarget.OfflineFree -> "offline-v1-${visionTarget.sourceLang.id}"
+                    visionTarget is VisionTarget.OfflineFree ->
+                        offlineCacheKey(visionTarget.sourceLang, mangaId, profile.terms.isNotEmpty(), profile.visionRevision)
                     learning -> "names-v1-$mangaId-${profile.visionRevision}"
                     directWithProfileOnly -> "profile-v1-$mangaId-${profile.visionRevision}"
                     else -> "v1"

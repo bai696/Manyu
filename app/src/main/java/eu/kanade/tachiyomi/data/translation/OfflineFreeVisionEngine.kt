@@ -20,8 +20,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -38,6 +41,11 @@ internal object OfflineFreeVisionEngine {
     const val MODEL_ID = "offline-mlkit-v1"
     private const val CROP_PAD_PX = 6
     private const val MIN_OCR_SIDE = 64
+
+    internal data class OcrOutcome(
+        val text: String,
+        val failed: Boolean = false,
+    )
 
     internal data class OcrLineBox(
         val text: String,
@@ -110,19 +118,28 @@ internal object OfflineFreeVisionEngine {
         val recognizer = recognizerFor(ocrLang)
 
         val recognized = ArrayList<Pair<DetectedBox, String>>(detected.regions.size)
+        var ocrErrorCount = 0
         for ((idx, region) in detected.regions.withIndex()) {
             currentCoroutineContext().ensureActive()
             onPhase("离线识别 ${idx + 1}/${detected.regions.size}")
-            val text = recognizeRegion(bitmap, region, recognizer, ocrLang)
+            val outcome = recognizeRegion(bitmap, region, recognizer, ocrLang)
+            if (outcome.failed) {
+                ocrErrorCount++
+                continue
+            }
+            val text = outcome.text
             if (text.isNotBlank() && !isLikelyNoiseOrSfx(text, region.kind)) {
                 recognized.add(region to text)
             }
         }
         if (recognized.isEmpty()) {
+            if (ocrErrorCount > 0) {
+                throw DirectVisionException("离线识别", "本地 OCR 识别异常，请重试")
+            }
             throw DirectVisionException("离线识别", "本页没有识别到可译文字")
         }
 
-        val groups = JSONArray()
+        val groups = ArrayList<TranslatedGroup>(recognized.size)
         val downloadedLangs = HashSet<String>()
         for ((idx, pair) in recognized.withIndex()) {
             currentCoroutineContext().ensureActive()
@@ -143,49 +160,79 @@ internal object OfflineFreeVisionEngine {
             }
             val zh = applyGlossaryHint(normalizeTranslatedText(src, rawZh), src, glossaryTerms)
             if (zh.isBlank()) continue
-            groups.put(
-                JSONObject()
-                    .put("box", JSONArray().apply { region.box.forEach { put(it) } })
-                    .put("src", src)
-                    .put("zh", zh),
-            )
+            groups.add(TranslatedGroup(box = region.box, src = src, zh = zh))
         }
-        if (groups.length() == 0) {
+        if (groups.isEmpty()) {
             throw DirectVisionException("离线翻译", "本页没有识别到可译文字")
         }
 
-        return JSONObject()
-            .put("hash", imageHash)
-            .put("model", MODEL_ID)
-            .put("direct", true)
-            .put("regionSource", detected.regionSource)
-            .put("groups", groups)
-            .toString()
+        return buildOfflineReplyJson(
+            imageHash = imageHash,
+            regionSource = detected.regionSource,
+            groups = groups,
+            partial = ocrErrorCount > 0,
+        )
+    }
+
+    internal data class TranslatedGroup(
+        val box: IntArray,
+        val src: String,
+        val zh: String,
+    )
+
+    internal fun buildOfflineReplyJson(
+        imageHash: String,
+        regionSource: String,
+        groups: List<TranslatedGroup>,
+        partial: Boolean,
+    ): String = Json.encodeToString(
+        buildJsonObject {
+            put("hash", imageHash)
+            put("model", MODEL_ID)
+            put("direct", true)
+            put("regionSource", regionSource)
+            put("partial", partial)
+            put(
+                "groups",
+                buildJsonArray {
+                    for (g in groups) {
+                        add(
+                            buildJsonObject {
+                                put("box", buildJsonArray { g.box.forEach { add(it) } })
+                                put("src", g.src)
+                                put("zh", g.zh)
+                            },
+                        )
+                    }
+                },
+            )
+        },
+    )
+
+    internal fun predownloadTargets(lang: OfflineSourceLang): List<Pair<String, String>> = when (lang) {
+        OfflineSourceLang.AUTO -> listOf(
+            "日→中" to TranslateLanguage.JAPANESE,
+            "韩→中" to TranslateLanguage.KOREAN,
+            "英→中" to TranslateLanguage.ENGLISH,
+        )
+        OfflineSourceLang.JAPANESE -> listOf("日→中" to TranslateLanguage.JAPANESE)
+        OfflineSourceLang.KOREAN -> listOf("韩→中" to TranslateLanguage.KOREAN)
+        OfflineSourceLang.ENGLISH -> listOf("英→中" to TranslateLanguage.ENGLISH)
     }
 
     suspend fun checkModelStatus(lang: OfflineSourceLang): String {
         val manager = RemoteModelManager.getInstance()
-        val targets = when (lang) {
-            OfflineSourceLang.AUTO -> listOf("日" to TranslateLanguage.JAPANESE, "韩" to TranslateLanguage.KOREAN, "英" to TranslateLanguage.ENGLISH)
-            OfflineSourceLang.JAPANESE -> listOf("日" to TranslateLanguage.JAPANESE)
-            OfflineSourceLang.KOREAN -> listOf("韩" to TranslateLanguage.KOREAN)
-            OfflineSourceLang.ENGLISH -> listOf("英" to TranslateLanguage.ENGLISH)
-        }
+        val targets = predownloadTargets(lang)
         val zhReady = isDownloaded(manager, TranslateLanguage.CHINESE)
-        val parts = targets.map { (name, code) ->
+        val parts = targets.map { (label, code) ->
             val ok = zhReady && isDownloaded(manager, code)
-            "$name→中" + if (ok) " ✓已就绪" else " ○未下载"
+            label + if (ok) " ✓已就绪" else " ○未下载"
         }
         return "离线语言包：" + parts.joinToString(" · ")
     }
 
     suspend fun predownloadModels(lang: OfflineSourceLang, onPhase: (String) -> Unit = {}): String {
-        val targets = when (lang) {
-            OfflineSourceLang.AUTO -> listOf("日→中" to TranslateLanguage.JAPANESE, "英→中" to TranslateLanguage.ENGLISH)
-            OfflineSourceLang.JAPANESE -> listOf("日→中" to TranslateLanguage.JAPANESE)
-            OfflineSourceLang.KOREAN -> listOf("韩→中" to TranslateLanguage.KOREAN)
-            OfflineSourceLang.ENGLISH -> listOf("英→中" to TranslateLanguage.ENGLISH)
-        }
+        val targets = predownloadTargets(lang)
         for ((label, code) in targets) {
             currentCoroutineContext().ensureActive()
             onPhase("正在下载 $label 离线包…")
@@ -228,8 +275,8 @@ internal object OfflineFreeVisionEngine {
         region: DetectedBox,
         recognizer: TextRecognizer,
         ocrLang: String,
-    ): String {
-        val crop = cropRegionBitmap(page, region.box) ?: return ""
+    ): OcrOutcome {
+        val crop = cropRegionBitmap(page, region.box) ?: return OcrOutcome("")
         return try {
             val result = recognizer.process(InputImage.fromBitmap(crop, 0)).awaitTask()
             val lines = ArrayList<OcrLineBox>()
@@ -246,11 +293,11 @@ internal object OfflineFreeVisionEngine {
                 }
             }
             val verticalJapanese = ocrLang == "ja" && isVerticalBubble(region.box, lines)
-            assembleBubbleLines(lines, verticalJapanese = verticalJapanese)
+            OcrOutcome(assembleBubbleLines(lines, verticalJapanese = verticalJapanese), failed = false)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            ""
+            OcrOutcome("", failed = true)
         } finally {
             crop.recycle()
         }

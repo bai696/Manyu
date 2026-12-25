@@ -72,4 +72,47 @@ class OfflineFreeVisionEngineTest {
             OfflineFreeVisionEngine.applyGlossaryHint("イヴ好温柔！", "イヴ優しい！", terms),
         )
     }
+
+    @Test
+    fun `predownloadTargets in AUTO mode includes Japanese Korean and English`() {
+        val codes = OfflineFreeVisionEngine.predownloadTargets(OfflineSourceLang.AUTO).map { it.second }
+        assertEquals(listOf("ja", "ko", "en"), codes)
+        assertEquals(listOf("ko"), OfflineFreeVisionEngine.predownloadTargets(OfflineSourceLang.KOREAN).map { it.second })
+    }
+
+    @Test
+    fun `offline cache keys incorporate mangaId and glossary revision when fixed terms exist`() {
+        assertEquals(
+            "offline-v1-auto",
+            VisionPage.offlineCacheKey(OfflineSourceLang.AUTO, mangaId = 42L, hasTerms = false, visionRevision = "rev1"),
+        )
+        val rev1Key = VisionPage.offlineCacheKey(OfflineSourceLang.AUTO, mangaId = 42L, hasTerms = true, visionRevision = "rev1")
+        val rev2Key = VisionPage.offlineCacheKey(OfflineSourceLang.AUTO, mangaId = 42L, hasTerms = true, visionRevision = "rev2")
+        assertEquals("offline-v1-auto-42-rev1", rev1Key)
+        assertEquals("offline-v1-auto-42-rev2", rev2Key)
+
+        val restoreRev2 = VisionPage.offlineRestorePrefixes(mangaId = 42L, hasTerms = true, visionRevision = "rev2")
+        assertTrue(rev2Key in restoreRev2)
+        assertFalse(rev1Key in restoreRev2)
+    }
+
+    @Test
+    fun `buildOfflineReplyJson marks partial true when OCR failures occurred`() {
+        val groups = listOf(
+            OfflineFreeVisionEngine.TranslatedGroup(
+                box = intArrayOf(10, 20, 80, 90),
+                src = "はい",
+                zh = "好的",
+            ),
+        )
+        val partialJson = kotlinx.serialization.json.Json.parseToJsonElement(
+            OfflineFreeVisionEngine.buildOfflineReplyJson("hash1", "rtdetr", groups, partial = true),
+        ) as kotlinx.serialization.json.JsonObject
+        assertEquals("true", partialJson["partial"].toString())
+
+        val completeJson = kotlinx.serialization.json.Json.parseToJsonElement(
+            OfflineFreeVisionEngine.buildOfflineReplyJson("hash1", "rtdetr", groups, partial = false),
+        ) as kotlinx.serialization.json.JsonObject
+        assertEquals("false", completeJson["partial"].toString())
+    }
 }
