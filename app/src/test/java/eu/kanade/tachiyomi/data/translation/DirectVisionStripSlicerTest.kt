@@ -162,4 +162,35 @@ class DirectVisionStripSlicerTest {
         assertEquals(18f, ManyuTranslation.visionOverlayStyle(direct = true, pageWidth = 867).minFontPx)
         assertTrue(ManyuTranslation.visionOverlayStyle(direct = true, pageWidth = 200).minFontPx < 10f)
     }
+
+    @Test
+    fun `mergeSliceReplies marks partial true when merged bubbles exceed MAX_MERGED_GROUPS`() {
+        fun makeSlice(startIdx: Int, count: Int): String {
+            val items = (0 until count).joinToString(",") { i ->
+                val y = (i * 15).coerceAtMost(1450)
+                """{"src":"Line ${startIdx + i}","zh":"台词${startIdx + i}","box":[10,$y,200,${y + 12}]}"""
+            }
+            return """{"groups":[$items],"names":[{"src":"Jin-Woo","zh":"振宇","kind":"人物","evidence":"Jin-Woo -> 振宇"}],"partial":false}"""
+        }
+
+        val mergedStr = DirectVisionStripSlicer.mergeSliceReplies(
+            slices = listOf(
+                DirectVisionStripSlicer.SliceReply(0, 1600, 800, 1600, makeSlice(0, 100)),
+                DirectVisionStripSlicer.SliceReply(1600, 1600, 800, 1600, makeSlice(100, 100)),
+            ),
+            rawW = 800,
+            rawH = 3200,
+            targetW = 800,
+            targetH = 3200,
+            imageHash = sampleHash,
+            model = "qwen3-vl-plus",
+            regionSource = RtDetrComicDetector.SOURCE_ID,
+            hasMemory = true,
+        )
+
+        val merged = json.parseToJsonElement(mergedStr).jsonObject
+        assertEquals(DirectVisionStripSlicer.MAX_MERGED_GROUPS, merged["groups"]!!.jsonArray.size)
+        assertEquals("true", merged["partial"]?.jsonPrimitive?.content)
+        assertTrue(merged["names"]!!.jsonArray.isEmpty(), "truncated partial page must not commit partial names")
+    }
 }

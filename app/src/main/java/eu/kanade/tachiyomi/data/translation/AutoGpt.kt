@@ -27,6 +27,7 @@ internal class AutoGpt(private val a: ReaderActivity) {
     private val loading = mutableSetOf<Deferred<Boolean>>()
     private var width = 3
     private val running = MutableStateFlow(0)
+    private val anchorRunning = MutableStateFlow(0)
     private val reviews = mutableSetOf<Pair<Long,Int>>()
     private val inflight = mutableSetOf<ReaderPage>()
     val progress = MutableStateFlow("")
@@ -289,22 +290,31 @@ internal class AutoGpt(private val a: ReaderActivity) {
                 if (!current() || !window.takePage()) break
                 val key = book.chapter.id to page.index
                 if (key in skipped || page.visionLayer.value.plan != null || VisionPage.hidden(a, page)) continue
-                running.first { it < limit || !current() }
+                val isAnchor = page === anchor
+                running.first {
+                    !current() || AutoGptSlotPolicy.canStart(
+                        isAnchor = isAnchor,
+                        running = it,
+                        anchorRunning = anchorRunning.value,
+                        limit = limit,
+                    )
+                }
                 if (!current()) break
                 if (page.visionLayer.value.plan != null || VisionPage.hidden(a, page)) continue
                 val previous = tail
                 running.value++
+                if (isAnchor) anchorRunning.value++
                 inflight.add(page)
-                status.value = if (page === anchor) "翻译中" else "预译中"
+                status.value = if (isAnchor) "翻译中" else "预译中"
                 updateProgress()
                 tail = launch(start = CoroutineStart.UNDISPATCHED) {
                     var phase = "加载原图"
                     try {
                         if (ready(page)) {
                             if (current()) VisionPage.process(a, page, target,
-                                true, ::current, foreground = page === anchor,
+                                true, ::current, foreground = isAnchor,
                                 beforeCommit = { previous?.join() }) { phase = it }
-                        } else if (current() && page === anchor) {
+                        } else if (current() && isAnchor) {
                             failure.compareAndSet(null, IllegalStateException("页面未加载，请稍后继续"))
                         }
                     } catch (e: CancellationException) {
@@ -322,6 +332,7 @@ internal class AutoGpt(private val a: ReaderActivity) {
                     } finally {
                         // Preserve ordering even for cache hits, empty pages and failed requests.
                         try { previous?.join() } finally {
+                            if (isAnchor) anchorRunning.value = (anchorRunning.value - 1).coerceAtLeast(0)
                             running.value--
                             inflight.remove(page)
                             updateProgress()
@@ -339,6 +350,26 @@ internal class AutoGpt(private val a: ReaderActivity) {
         for (next in following) {
             if (!current() || window.remaining == 0) break
             a.viewModel.withTranslationChapter(next) { loaded -> scan(loaded, 0) }
+        }
+    }
+}
+
+internal object AutoGptSlotPolicy {
+    /**
+     * Reserve an express priority slot for the currently viewed reading page ([isAnchor])
+     * so background prefetches draining from a previous page never block the active page.
+     */
+    fun canStart(
+        isAnchor: Boolean,
+        running: Int,
+        anchorRunning: Int,
+        limit: Int,
+    ): Boolean {
+        val safeLimit = limit.coerceAtLeast(1)
+        return if (isAnchor) {
+            running < safeLimit || (anchorRunning == 0 && running <= safeLimit)
+        } else {
+            running < safeLimit
         }
     }
 }

@@ -407,18 +407,24 @@ internal class DirectVisionClient(
 
     private fun mapNetworkException(e: IOException, phase: String): DirectVisionException {
         if (e is DirectVisionException) return e
+        // Only failures guaranteed to occur BEFORE the server received/charged the request are
+        // safe for automatic retry. Read timeouts and mid-flight I/O errors have uncertain
+        // server-side completion, so pause instead of risking duplicate billing.
+        val safeBeforeSend = e is UnknownHostException ||
+            e is ConnectException ||
+            e is NoRouteToHostException
         val msg = when (e) {
             is SocketTimeoutException, is InterruptedIOException ->
-                "API 响应超时，可尝试开启「关闭混合思考」或降低并发"
+                "API 响应超时（服务端可能仍在处理，已暂停自动重试避免重复扣费），可开启「关闭混合思考」或降低并发后手动重试"
             is UnknownHostException -> "无法解析 API 域名，请检查网络或 Base URL"
             is ConnectException, is NoRouteToHostException -> "无法连接到 API 服务器，请检查网络与地址"
             is SSLException -> "TLS 证书校验失败，请检查 HTTPS 配置或系统时间"
-            else -> "网络请求失败（${e.javaClass.simpleName}）"
+            else -> "网络传输中断（${e.javaClass.simpleName}，已暂停自动重试避免重复扣费）"
         }
         return DirectVisionException(
             phase = phase,
             userMessage = msg,
-            retryable = true,
+            retryable = safeBeforeSend,
             cause = e,
         )
     }
@@ -451,11 +457,17 @@ internal class DirectVisionClient(
                 httpStatus = 500,
                 retryable = false,
             )
-            502, 503, 504 -> throw DirectVisionException(
+            502, 503 -> throw DirectVisionException(
                 phase = "云端请求",
                 userMessage = "API 服务端暂不可用（HTTP ${reply.code}）",
                 httpStatus = reply.code,
                 retryable = true,
+            )
+            504 -> throw DirectVisionException(
+                phase = "云端请求",
+                userMessage = "API 网关超时（HTTP 504，服务端可能已扣费，已暂停自动重试）",
+                httpStatus = 504,
+                retryable = false,
             )
             else -> {
                 val suffix = if (detail.isNotEmpty()) "：$detail" else ""
@@ -552,6 +564,11 @@ internal class DirectVisionClient(
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024L
+
+        internal fun originKey(baseUrl: String): String? {
+            val url = baseUrl.trim().trimEnd('/').toHttpUrlOrNull() ?: return null
+            return "${url.scheme.lowercase()}://${url.host.lowercase()}:${url.port}"
+        }
 
         internal fun isPrivateOrLocalHost(host: String): Boolean {
             val h = host.trim().lowercase().removePrefix("[").removeSuffix("]")

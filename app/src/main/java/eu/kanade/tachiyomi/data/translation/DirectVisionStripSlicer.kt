@@ -26,7 +26,7 @@ internal object DirectVisionStripSlicer {
     const val TALL_ASPECT_RATIO = 2.4f
     const val TALL_MIN_HEIGHT = 2400
 
-    private const val MAX_MERGED_GROUPS = 100
+    internal const val MAX_MERGED_GROUPS = 180
     private const val MAX_NAMES = 32
     private const val MAX_OBSERVATIONS = 12
     private const val MAX_REPLY_BYTES = 262_116
@@ -141,6 +141,8 @@ internal object DirectVisionStripSlicer {
                     }
                 } else if (groups.size < MAX_MERGED_GROUPS) {
                     groups.add(candidate)
+                } else {
+                    anyPartial = true
                 }
             }
 

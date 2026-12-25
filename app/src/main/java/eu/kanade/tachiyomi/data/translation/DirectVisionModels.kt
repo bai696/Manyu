@@ -68,6 +68,25 @@ internal data class DirectVisionConfig(
         const val MIN_CONCURRENCY = 1
         const val MAX_CONCURRENCY = 6
         const val DEFAULT_CONCURRENCY = 2
+
+        /**
+         * Only reuse [savedKey] when [currentBaseUrl] points to the exact same origin
+         * (scheme + host + port) as [savedBaseUrl]. Prevents silently leaking a saved
+         * provider's API key to a newly entered relay/endpoint.
+         */
+        fun resolveEffectiveApiKey(
+            enteredKey: String,
+            savedKey: String,
+            savedBaseUrl: String,
+            currentBaseUrl: String,
+        ): String {
+            val typed = enteredKey.trim()
+            if (typed.isNotEmpty()) return typed
+            if (savedKey.isBlank()) return ""
+            val savedOrigin = DirectVisionClient.originKey(savedBaseUrl) ?: return ""
+            val currentOrigin = DirectVisionClient.originKey(currentBaseUrl) ?: return ""
+            return if (savedOrigin == currentOrigin) savedKey else ""
+        }
     }
 }
 

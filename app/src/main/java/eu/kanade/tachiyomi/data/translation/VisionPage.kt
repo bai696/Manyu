@@ -624,6 +624,111 @@ internal object VisionPage {
         }
     }
 
+    internal data class CacheStats(
+        val pageFiles: Int,
+        val totalBytes: Long,
+    ) {
+        fun formatSummary(): String {
+            val mb = totalBytes / (1024.0 * 1024.0)
+            return if (pageFiles == 0) {
+                "本地译文缓存：暂无（清理不会影响固定译名与人物记忆）"
+            } else {
+                String.format(
+                    java.util.Locale.US,
+                    "本地译文缓存：%d 页 · %.2f MB（清理保留固定译名与人物记忆）",
+                    pageFiles,
+                    mb,
+                )
+            }
+        }
+    }
+
+    private fun isVisionPageCacheFile(file: File): Boolean =
+        file.isFile && file.name.startsWith("vision-") && file.name.endsWith(".json")
+
+    internal fun measureTranslationCache(durableDir: File, cacheDir: File): CacheStats {
+        val seen = HashMap<String, Long>()
+        for (dir in listOf(durableDir, cacheDir)) {
+            dir.listFiles()?.forEach { f ->
+                if (isVisionPageCacheFile(f)) {
+                    seen.putIfAbsent(f.name, f.length())
+                }
+            }
+        }
+        return CacheStats(pageFiles = seen.size, totalBytes = seen.values.sum())
+    }
+
+    fun measureTranslationCache(context: Context): CacheStats =
+        measureTranslationCache(File(context.noBackupFilesDir, "manyu-gpt-pages"), context.cacheDir)
+
+    internal fun clearTranslationCache(
+        durableDir: File,
+        cacheDir: File,
+        prefs: SharedPreferences,
+        mangaId: Long? = null,
+    ): Int {
+        var deleted = 0
+        if (mangaId == null) {
+            for (dir in listOf(durableDir, cacheDir)) {
+                dir.listFiles()?.forEach { f ->
+                    if (isVisionPageCacheFile(f) && f.delete()) deleted++
+                }
+            }
+            synchronized(selectionLock) {
+                prefs.edit().clear().apply()
+            }
+            return deleted
+        }
+
+        val prefix = "$mangaId:"
+        val targetFiles = HashSet<String>()
+        val otherRefs = HashSet<String>()
+        val keysToRemove = ArrayList<String>()
+        synchronized(selectionLock) {
+            for ((k, v) in prefs.all) {
+                val raw = v as? String ?: continue
+                val fname = stripOriginalPrefix(raw)
+                if (k.startsWith(prefix)) {
+                    keysToRemove.add(k)
+                    if (fname.isNotBlank() && '/' !in fname) targetFiles.add(fname)
+                } else if (fname.isNotBlank() && '/' !in fname) {
+                    otherRefs.add(fname)
+                }
+            }
+            if (keysToRemove.isNotEmpty()) {
+                val editor = prefs.edit()
+                for (k in keysToRemove) editor.remove(k)
+                editor.apply()
+            }
+        }
+        val scopedMarkers = listOf(
+            "vision-names-v1-$mangaId-",
+            "vision-profile-v1-$mangaId-",
+        )
+        val offlineScopedPattern = Regex("^vision-offline-v1-[a-z]+-$mangaId-.*\\.json$")
+        for (dir in listOf(durableDir, cacheDir)) {
+            dir.listFiles()?.forEach { f ->
+                if (!isVisionPageCacheFile(f)) return@forEach
+                val name = f.name
+                val belongsToManga = name in targetFiles ||
+                    scopedMarkers.any { name.startsWith(it) } ||
+                    offlineScopedPattern.matches(name)
+                if (belongsToManga && name !in otherRefs && f.delete()) {
+                    deleted++
+                }
+            }
+        }
+        return deleted
+    }
+
+    fun clearTranslationCache(context: Context, mangaId: Long? = null): Int =
+        clearTranslationCache(
+            durableDir = File(context.noBackupFilesDir, "manyu-gpt-pages"),
+            cacheDir = context.cacheDir,
+            prefs = selection(context),
+            mangaId = mangaId,
+        )
+
     internal fun offlineCacheKey(
         sourceLang: OfflineSourceLang,
         mangaId: Long,
@@ -1356,6 +1461,48 @@ internal object VisionPage {
             addView(chapterResume)
         }
         form.addView(chapterActions)
+
+        val cacheStatsView = android.widget.TextView(a).apply { text = "正在统计本地译文缓存…" }
+        val clearMangaCacheBtn = android.widget.Button(a).apply { text = "清本作缓存" }
+        val clearAllCacheBtn = android.widget.Button(a).apply { text = "清全部译文缓存" }
+        val cacheActions = LinearLayout(a).apply {
+            addView(clearMangaCacheBtn)
+            addView(clearAllCacheBtn)
+        }
+        form.addView(cacheStatsView)
+        form.addView(cacheActions)
+
+        fun refreshCacheStats() {
+            a.lifecycleScope.launch {
+                val stats = withContext(Dispatchers.IO) { measureTranslationCache(a) }
+                if (!a.isDestroyed) cacheStatsView.text = stats.formatSummary()
+            }
+        }
+        refreshCacheStats()
+        clearMangaCacheBtn.setOnClickListener {
+            clearMangaCacheBtn.isEnabled = false
+            a.lifecycleScope.launch {
+                val count = withContext(Dispatchers.IO) { clearTranslationCache(a, mangaId = mangaId) }
+                page.chapter.pages?.forEach { p -> p.visionLayer.value = VisionLayer() }
+                refreshCacheStats()
+                if (!a.isDestroyed) {
+                    note("已清理本作译文缓存（删除 $count 个文件，已保留固定译名与人物记忆）")
+                    clearMangaCacheBtn.isEnabled = true
+                }
+            }
+        }
+        clearAllCacheBtn.setOnClickListener {
+            clearAllCacheBtn.isEnabled = false
+            a.lifecycleScope.launch {
+                val count = withContext(Dispatchers.IO) { clearTranslationCache(a, mangaId = null) }
+                page.chapter.pages?.forEach { p -> p.visionLayer.value = VisionLayer() }
+                refreshCacheStats()
+                if (!a.isDestroyed) {
+                    note("已清理全部译文缓存（删除 $count 个文件，已保留固定译名与人物记忆）")
+                    clearAllCacheBtn.isEnabled = true
+                }
+            }
+        }
 
         ping.setOnClickListener {
             val address = ip.text.toString().trim()

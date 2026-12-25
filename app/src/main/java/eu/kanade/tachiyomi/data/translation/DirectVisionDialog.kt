@@ -25,6 +25,7 @@ internal class DirectVisionDialogPanel(
     private val onCleared: () -> Unit,
 ) {
     private var savedApiKey: String = initial.apiKey
+    private var savedBaseUrl: String = initial.baseUrl
 
     private val baseUrlInput = EditText(activity).apply {
         hint = "Base URL，如 https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -148,6 +149,26 @@ internal class DirectVisionDialogPanel(
             },
         )
 
+        fun refreshApiKeyHint() {
+            val currentUrl = baseUrlInput.text.toString().trim()
+            val canReuse = savedApiKey.isNotEmpty() &&
+                DirectVisionClient.originKey(savedBaseUrl) != null &&
+                DirectVisionClient.originKey(savedBaseUrl) == DirectVisionClient.originKey(currentUrl)
+            apiKeyInput.hint = when {
+                canReuse -> "API Key（已加密保存，留空沿用同站点旧密钥）"
+                savedApiKey.isNotEmpty() -> "已更换服务地址，请重新输入对应的 API Key"
+                else -> "API Key（Bearer Token）"
+            }
+        }
+        refreshApiKeyHint()
+        baseUrlInput.addTextChangedListener(
+            object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: android.text.Editable?) = refreshApiKeyHint()
+            },
+        )
+
         if (initial.isReady) {
             infoView.text = "已加密保存 · ${initial.model} · 并发上限 ${initial.concurrency}"
         }
@@ -175,8 +196,9 @@ internal class DirectVisionDialogPanel(
                         return@launch
                     }
                     savedApiKey = cfg.apiKey
+                    savedBaseUrl = cfg.baseUrl
                     apiKeyInput.setText("")
-                    apiKeyInput.hint = "API Key（已加密保存，留空沿用旧密钥）"
+                    refreshApiKeyHint()
                     onSaved(cfg)
                     infoView.text = "连接成功并已保存 · ${result.model} · ${result.elapsedMs}ms · 并发上限 ${cfg.concurrency}"
                     onConnected()
@@ -196,9 +218,10 @@ internal class DirectVisionDialogPanel(
             testButton.isEnabled = false
             baseUrlInput.setText("")
             apiKeyInput.setText("")
-            apiKeyInput.hint = "API Key（Bearer Token）"
             modelInput.setText("")
             savedApiKey = ""
+            savedBaseUrl = ""
+            refreshApiKeyHint()
             detectGroup.check(detectSomRadio.id)
             coordGroup.check(coordNormRadio.id)
             disableThinkingCheck.isChecked = true
@@ -214,8 +237,14 @@ internal class DirectVisionDialogPanel(
     }
 
     fun readInputConfig(): DirectVisionConfig {
+        val currentBaseUrl = baseUrlInput.text.toString().trim()
         val enteredKey = apiKeyInput.text.toString().trim()
-        val effectiveKey = enteredKey.ifEmpty { savedApiKey }
+        val effectiveKey = DirectVisionConfig.resolveEffectiveApiKey(
+            enteredKey = enteredKey,
+            savedKey = savedApiKey,
+            savedBaseUrl = savedBaseUrl,
+            currentBaseUrl = currentBaseUrl,
+        )
         val detectMode = if (detectGroup.checkedRadioButtonId == detectModelRadio.id) {
             DirectDetectMode.MODEL_BOX
         } else {
@@ -227,7 +256,7 @@ internal class DirectVisionDialogPanel(
             DirectCoordMode.NORM_1000
         }
         return DirectVisionConfig(
-            baseUrl = baseUrlInput.text.toString().trim(),
+            baseUrl = currentBaseUrl,
             apiKey = effectiveKey,
             model = modelInput.text.toString().trim(),
             detectMode = detectMode,
@@ -240,7 +269,15 @@ internal class DirectVisionDialogPanel(
     fun validateOrError(): String? {
         val cfg = readInputConfig()
         if (cfg.baseUrl.isBlank()) return "请填写 API Base URL"
-        if (cfg.apiKey.isBlank()) return "请填写 API Key"
+        if (cfg.apiKey.isBlank()) {
+            val originChanged = savedApiKey.isNotEmpty() &&
+                DirectVisionClient.originKey(savedBaseUrl) != DirectVisionClient.originKey(cfg.baseUrl)
+            return if (originChanged) {
+                "已更换 API 服务地址，为防密钥泄露请重新输入对应的 API Key"
+            } else {
+                "请填写 API Key"
+            }
+        }
         if (cfg.model.isBlank()) return "请填写模型名称"
         return try {
             DirectVisionClient().parseAndValidateBaseUrl(cfg.baseUrl)

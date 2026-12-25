@@ -299,7 +299,15 @@ class DirectVisionClientTest {
         assertEquals(503, ex503.httpStatus)
         assertTrue(ex503.retryable)
 
-        // Read timeout
+        // 504 gateway timeout must NOT auto-retry (upstream may already have billed)
+        statusCode.set(504)
+        val ex504 = assertThrows(DirectVisionException::class.java) {
+            runBlocking { client.translatePage(cfg, "IMG", 1000, 1000, sampleHash, null) }
+        }
+        assertEquals(504, ex504.httpStatus)
+        assertFalse(ex504.retryable)
+
+        // Read timeout must NOT auto-retry (server may already be processing/charging)
         statusCode.set(200)
         delayMs.set(800)
         val shortTimeoutClient = DirectVisionClient(
@@ -312,8 +320,63 @@ class DirectVisionClientTest {
         val exTimeout = assertThrows(DirectVisionException::class.java) {
             runBlocking { shortTimeoutClient.translatePage(cfg, "IMG", 1000, 1000, sampleHash, null) }
         }
-        assertTrue(exTimeout.retryable)
+        assertFalse(exTimeout.retryable)
         assertTrue(exTimeout.userMessage.contains("超时"))
+    }
+
+    @Test
+    fun `api key reuse is strictly bound to matching origin and never leaks to a new host`() {
+        assertEquals(
+            "sk-dashscope",
+            DirectVisionConfig.resolveEffectiveApiKey(
+                enteredKey = "",
+                savedKey = "sk-dashscope",
+                savedBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                currentBaseUrl = "https://dashscope.aliyuncs.com/v1",
+            ),
+        )
+        // Switching provider/relay host must NOT carry over the saved key
+        assertEquals(
+            "",
+            DirectVisionConfig.resolveEffectiveApiKey(
+                enteredKey = "",
+                savedKey = "sk-dashscope",
+                savedBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                currentBaseUrl = "https://relay.other-provider.com/v1",
+            ),
+        )
+        // Changing port or scheme also counts as a different origin
+        assertEquals(
+            "",
+            DirectVisionConfig.resolveEffectiveApiKey(
+                enteredKey = "",
+                savedKey = "sk-local",
+                savedBaseUrl = "http://127.0.0.1:8000/v1",
+                currentBaseUrl = "http://127.0.0.1:9000/v1",
+            ),
+        )
+        // Explicitly typed new key is always accepted
+        assertEquals(
+            "sk-new-relay",
+            DirectVisionConfig.resolveEffectiveApiKey(
+                enteredKey = "sk-new-relay",
+                savedKey = "sk-dashscope",
+                savedBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                currentBaseUrl = "https://relay.other-provider.com/v1",
+            ),
+        )
+    }
+
+    @Test
+    fun `AutoGptSlotPolicy reserves express priority slot for current reading page over prefetches`() {
+        // When background prefetches fill all limit slots (running == 2, limit == 2, anchorRunning == 0):
+        assertFalse(AutoGptSlotPolicy.canStart(isAnchor = false, running = 2, anchorRunning = 0, limit = 2))
+        assertTrue(AutoGptSlotPolicy.canStart(isAnchor = true, running = 2, anchorRunning = 0, limit = 2))
+        // Once anchor express slot is already in use, a second anchor waits
+        assertFalse(AutoGptSlotPolicy.canStart(isAnchor = true, running = 3, anchorRunning = 1, limit = 2))
+        assertFalse(AutoGptSlotPolicy.canStart(isAnchor = false, running = 3, anchorRunning = 1, limit = 2))
+        // Normal capacity still works when running < limit
+        assertTrue(AutoGptSlotPolicy.canStart(isAnchor = false, running = 1, anchorRunning = 0, limit = 2))
     }
 
     @Test

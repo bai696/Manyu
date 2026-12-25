@@ -168,6 +168,47 @@ class VisionPageChapterOriginalTest {
     }
 
     @Test
+    fun `measure and clear translation cache supports per-manga and global cleanup while preserving memory files`(
+        @TempDir tempDir: File,
+    ) {
+        val durableDir = File(tempDir, "manyu-gpt-pages").apply { mkdirs() }
+        val cacheDir = File(tempDir, "cache").apply { mkdirs() }
+        val f1 = File(durableDir, "vision-v1-m1p0.json").apply { writeText("{\"groups\":[]}") }
+        val f2 = File(durableDir, "vision-names-v1-10-r1-hash.json").apply { writeText("{\"groups\":[1,2]}") }
+        val f3 = File(durableDir, "vision-v1-m2p0.json").apply { writeText("{\"groups\":[3]}") }
+        val nonCache = File(durableDir, "character-memory-10.json").apply { writeText("{\"keep\":true}") }
+
+        val prefs = InMemorySharedPreferences(
+            mutableMapOf(
+                VisionPage.slotKey(10, 1, 0) to f1.name,
+                VisionPage.slotKey(10, 1, 1) to "original:${f2.name}",
+                VisionPage.slotKey(20, 2, 0) to f3.name,
+            ),
+        )
+
+        val before = VisionPage.measureTranslationCache(durableDir, cacheDir)
+        assertEquals(3, before.pageFiles)
+        assertEquals(f1.length() + f2.length() + f3.length(), before.totalBytes)
+
+        // Per-manga cleanup removes manga 10 only and keeps manga 20 + non-cache files
+        val removedManga10 = VisionPage.clearTranslationCache(durableDir, cacheDir, prefs, mangaId = 10L)
+        assertEquals(2, removedManga10)
+        assertFalse(f1.exists())
+        assertFalse(f2.exists())
+        assertTrue(f3.exists())
+        assertTrue(nonCache.exists())
+        assertNull(prefs.getString(VisionPage.slotKey(10, 1, 0), null))
+        assertEquals(f3.name, prefs.getString(VisionPage.slotKey(20, 2, 0), null))
+
+        // Global cleanup removes remaining vision page cache files, still keeping non-cache files
+        val removedAll = VisionPage.clearTranslationCache(durableDir, cacheDir, prefs, mangaId = null)
+        assertEquals(1, removedAll)
+        assertFalse(f3.exists())
+        assertTrue(nonCache.exists())
+        assertEquals(0, VisionPage.measureTranslationCache(durableDir, cacheDir).pageFiles)
+    }
+
+    @Test
     fun `chapter toggle never creates modifies or deletes local cache json files`(@TempDir cacheDir: File) {
         val cacheFile = File(cacheDir, "vision-v1-deadbeef.json").apply {
             writeText("""{"hash":"deadbeef","groups":[]}""")

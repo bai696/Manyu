@@ -677,7 +677,7 @@ internal class ManyuTranslation(
         groups: org.json.JSONArray,
         direct: Boolean = false,
     ): li.joye.manyu.overlay.DrawPlan {
-        require(groups.length() in 1..100)
+        require(groups.length() in 1..DirectVisionStripSlicer.MAX_MERGED_GROUPS)
         val inputs = List(groups.length()) { i ->
             val row = groups.getJSONObject(i)
             val box = row.getJSONArray("box")
