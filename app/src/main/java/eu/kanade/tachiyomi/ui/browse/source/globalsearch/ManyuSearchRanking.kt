@@ -10,7 +10,6 @@ import eu.kanade.tachiyomi.ui.work.isChinese
 import eu.kanade.tachiyomi.ui.work.readingPriority
 import eu.kanade.tachiyomi.ui.work.isOrderedSubsequence
 import eu.kanade.tachiyomi.ui.work.matchSpan
-import eu.kanade.tachiyomi.ui.work.normalizedTitle
 import eu.kanade.tachiyomi.ui.work.normalizedTitleWords
 import eu.kanade.tachiyomi.ui.work.titleKey
 import eu.kanade.tachiyomi.ui.work.rankingAliases
@@ -23,28 +22,31 @@ internal data class ManyuSearchHit(val source: Source, val manga: Manga) {
 internal data class SearchWork(val work: ManyuWork, val relevance: Int)
 
 internal fun rankSearchWorks(query: String, variants: List<WorkVariant>, aliases: List<String> = emptyList()): List<SearchWork> {
+    if (variants.isEmpty()) return emptyList()
     val exact = (aliases + query).mapTo(hashSetOf(), ::titleKey)
-    val normalized = normalizedTitle(query)
-    val relatedAliases = (rankingAliases(query) + aliases.map(::normalizedTitleWords)).filter(String::isNotBlank).distinct()
-    val terms = normalizedTitleWords(query).split(' ').filter { it.isNotEmpty() }
+    val queryWords = normalizedTitleWords(query)
+    val normalized = queryWords.replace(" ", "")
+    val preparedAliases = (rankingAliases(query) + aliases.map(::normalizedTitleWords))
+        .filter(String::isNotBlank)
+        .distinct()
+        .map(::prepareTerm)
+    val preparedTerms = queryWords.split(' ').filter { it.isNotEmpty() }.map(::prepareTerm)
     // The ordered-subsequence rule is for unspaced CJK queries only: applied to Latin it makes
     // "man" match "Batman" (m-a-n in order) and drags unrelated titles into 相关作品.
     val subsequenceQuery = normalized.any { it.code >= 128 }
     // A Chinese query must not treat a Latin/Hangul alias as an exact title match:
     // "一人之下" and "The Outcast" are the same work, not the same edition.
     val hanQuery = query.hasHanTitle()
-    fun relevance(title: String): Int {
-        val key = normalizedTitle(title)
-        val words = normalizedTitleWords(title)
+    fun relevance(title: String, words: String, key: String): Int {
         return when {
             normalized.isEmpty() -> 4
-            titleKey(title) in exact -> if (hanQuery && !title.hasHanTitle()) 1 else 0
-            relatedAliases.any { startsWithWord(words, it) } -> 1
-            relatedAliases.any { containsTerm(it, words, key) } -> 2
-            terms.isNotEmpty() && terms.all { containsTerm(it, words, key) } -> 3
+            key in exact || titleKey(title) in exact -> if (hanQuery && !title.hasHanTitle()) 1 else 0
+            preparedAliases.any { startsWithWord(words, it.words) } -> 1
+            preparedAliases.any { containsTerm(it, words, key) } -> 2
+            preparedTerms.isNotEmpty() && preparedTerms.all { containsTerm(it, words, key) } -> 3
             // CJK 查询没有空格，"转生成史莱姆" 无法整体命中 "关于我转生后成为史莱姆的那件事"；
             // 允许字符按序出现（中间可夹字），否则这类查询会整批掉进"其他结果"。
-            normalized.length >= 3 && subsequenceQuery && isOrderedSubsequence(normalizedTitle(query), key) -> 3
+            normalized.length >= 3 && subsequenceQuery && isOrderedSubsequence(normalized, key) -> 3
             else -> 4
         }
     }
@@ -57,15 +59,18 @@ internal fun rankSearchWorks(query: String, variants: List<WorkVariant>, aliases
         val span: Int,
     )
     val queryKey = normalized
-    val chineseQuery = query.hasHanTitle()
+    val chineseQuery = hanQuery
+    val relevanceByVariant = HashMap<Triple<Long, String, Long>, Int>(variants.size)
     val scored = variants.map {
-        val titleKey = normalizedTitle(it.manga.title)
-        val relevance = relevance(it.manga.title)
+        val words = normalizedTitleWords(it.manga.title)
+        val compact = words.replace(" ", "")
+        val rel = relevance(it.manga.title, words, compact)
+        relevanceByVariant[it.key] = rel
         Scored(
             it,
-            relevance,
-            titleKey,
-            if (relevance == 3) matchSpan(queryKey, titleKey) else 0,
+            rel,
+            compact,
+            if (rel == 3) matchSpan(queryKey, compact) else 0,
         )
     }
     val sorted = scored.sortedWith(
@@ -82,7 +87,14 @@ internal fun rankSearchWorks(query: String, variants: List<WorkVariant>, aliases
         ),
     ).map { it.variant }
     return groupWorks(sorted, exact)
-        .map { SearchWork(it, relevance(it.representative.manga.title)) }
+        .map { work ->
+            val rep = work.representative
+            val rel = relevanceByVariant[rep.key] ?: run {
+                val words = normalizedTitleWords(rep.manga.title)
+                relevance(rep.manga.title, words, words.replace(" ", ""))
+            }
+            SearchWork(work, rel)
+        }
         .sortedBy { it.relevance }
 }
 
@@ -207,6 +219,18 @@ internal fun chapterProbeTargets(
 
 private val termRegexCache = java.util.concurrent.ConcurrentHashMap<String, Regex>()
 
+private data class PreparedTerm(
+    val words: String,
+    val compact: String,
+    val hasNonAscii: Boolean,
+)
+
+private fun prepareTerm(term: String): PreparedTerm = PreparedTerm(
+    words = term,
+    compact = term.replace(" ", ""),
+    hasNonAscii = term.any { it.code >= 128 },
+)
+
 /** Prefix match that stops at a word boundary, so "man" does not match "manager". */
 private fun startsWithWord(words: String, alias: String): Boolean =
     words.startsWith(alias) && (words.length == alias.length || words[alias.length] == ' ' || alias.last().code >= 128)
@@ -216,13 +240,35 @@ private fun startsWithWord(words: String, alias: String): Boolean =
  * and pushed unrelated titles into 相关作品. CJK has no word separators, so it stays a
  * substring match on the compact title.
  */
-private fun containsTerm(term: String, words: String, compact: String): Boolean {
-    if (term.isBlank()) return true
-    if (term.any { it.code >= 128 }) return term.replace(" ", "") in compact
-    val regex = termRegexCache.getOrPut(term) {
-        Regex("(?<![\\p{L}\\p{N}])" + Regex.escape(term) + "(?![\\p{L}\\p{N}])")
+private fun containsTerm(term: PreparedTerm, words: String, compact: String): Boolean {
+    if (term.words.isBlank()) return true
+    if (term.hasNonAscii) return term.compact in compact
+    val regex = termRegexCache.getOrPut(term.words) {
+        Regex("(?<![\\p{L}\\p{N}])" + Regex.escape(term.words) + "(?![\\p{L}\\p{N}])")
     }
     return regex.containsMatchIn(words)
+}
+
+/** Skip redundant re-ranking when a source update only adds Loading, Error, or empty results. */
+internal fun hasSameRankedInput(
+    previous: Map<Source, SearchItemResult>,
+    current: Map<Source, SearchItemResult>,
+): Boolean {
+    var prevNonEmpty = 0
+    for ((source, item) in previous) {
+        if (item is SearchItemResult.Success && !item.isEmpty) {
+            prevNonEmpty++
+            val cur = current[source] as? SearchItemResult.Success ?: return false
+            if (cur.result !== item.result && cur.result != item.result) return false
+        }
+    }
+    var curNonEmpty = 0
+    for ((_, item) in current) {
+        if (item is SearchItemResult.Success && !item.isEmpty) {
+            curNonEmpty++
+        }
+    }
+    return prevNonEmpty == curNonEmpty
 }
 
 internal fun rankSearchHits(query: String, hits: List<ManyuSearchHit>): List<List<ManyuSearchHit>> {

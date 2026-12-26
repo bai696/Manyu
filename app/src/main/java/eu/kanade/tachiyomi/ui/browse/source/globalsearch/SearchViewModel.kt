@@ -135,7 +135,14 @@ abstract class SearchViewModel(
         if (workSearch && query.isNullOrBlank()) {
             searchJob?.cancel()
             lastQuery = null
-            updateItems(emptyMap(), "", preparingSearch = false, missingChineseSources = false)
+            updateItems(
+                items = emptyMap(),
+                query = "",
+                preparingSearch = false,
+                missingChineseSources = false,
+                includeAllSources = false,
+                availableAllSources = 0,
+            )
         }
     }
 
@@ -150,36 +157,77 @@ abstract class SearchViewModel(
 
     fun search() = startSearch(debounce = false)
 
-    private fun startSearch(debounce: Boolean) {
-        val query = state.value.searchQuery?.trim().orEmpty()
+    fun expandSearchToAllSources() {
+        if (!workSearch || extensionFilter != null) return
+        val current = state.value
+        val query = current.submittedQuery.trim()
+        if (current.preparingSearch || query.isBlank() || !query.hasHanTitle() ||
+            current.includeAllSources || current.availableAllSources <= 0
+        ) {
+            return
+        }
+        if (current.searchQuery?.trim() != query) {
+            state.update { it.copy(searchQuery = query) }
+        }
+        startSearch(debounce = false, expandToAll = true, queryOverride = query)
+    }
+
+    private fun startSearch(
+        debounce: Boolean,
+        expandToAll: Boolean = false,
+        queryOverride: String? = null,
+    ) {
+        val query = (queryOverride ?: state.value.searchQuery)?.trim().orEmpty()
         val sourceFilter = state.value.sourceFilter
         if (query.isBlank()) return
 
         val sameQuery = lastQuery == query
         if (!workSearch && sameQuery && lastSourceFilter == sourceFilter) return
+        val includeAll = resolveIncludeAllForSearch(
+            query = query,
+            sameQuery = sameQuery,
+            currentIncludeAll = state.value.includeAllSources,
+            expandToAll = expandToAll,
+            workSearch = workSearch,
+            extensionFilter = extensionFilter,
+        )
+        val preserveExisting = workSearch && sameQuery && expandToAll
         lastQuery = query
         lastSourceFilter = sourceFilter
         searchJob?.cancel()
         if (workSearch) {
             if (!sameQuery) {
-                updateItems(emptyMap(), query, preparingSearch = true, missingChineseSources = false)
+                updateItems(
+                    items = emptyMap(),
+                    query = query,
+                    preparingSearch = true,
+                    missingChineseSources = false,
+                    includeAllSources = false,
+                    availableAllSources = 0,
+                )
             } else {
-                state.update { it.copy(preparingSearch = true, missingChineseSources = false) }
+                state.update {
+                    it.copy(
+                        preparingSearch = true,
+                        missingChineseSources = if (preserveExisting) it.missingChineseSources else false,
+                    )
+                }
             }
         }
 
         searchJob = viewModelScope.launch {
             if (debounce) delay(400)
-            val recheck = workSearch && !debounce && sameQuery
+            val recheck = workSearch && !debounce && sameQuery && !expandToAll
             if (recheck) {
                 ManyuChapterCounts.clearEmpty()
             }
             val now = SystemClock.elapsedRealtime()
-            val (sources, missingChinese) = try {
+            val (sources, missingChinese, availableAll) = try {
                 withContext(Dispatchers.IO) {
                     val enabled = getSelectedSources()
+                    val availableAllCount = countEnabledAllSources(query, enabled, workSearch, extensionFilter)
                     if (workSearch && extensionFilter == null) {
-                        val filtered = filterSourcesForQuery(query, enabled)
+                        val filtered = filterSourcesForQuery(query, enabled, includeAllForHan = includeAll)
                         val missingZh = query.hasHanTitle() &&
                             enabled.any { !it.isLocal() } &&
                             filtered.none { !it.isLocal() }
@@ -190,15 +238,25 @@ abstract class SearchViewModel(
                             health = globalSourceSearchHealth,
                             nowMs = now,
                         )
-                        ordered to missingZh
+                        Triple(ordered, missingZh, availableAllCount)
                     } else {
-                        enabled to false
+                        Triple(enabled, false, 0)
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                updateItems(emptyMap(), query, missingChineseSources = false)
+                if (preserveExisting) {
+                    state.update { it.copy(preparingSearch = false) }
+                } else {
+                    updateItems(
+                        items = emptyMap(),
+                        query = query,
+                        missingChineseSources = false,
+                        includeAllSources = false,
+                        availableAllSources = 0,
+                    )
+                }
                 return@launch
             }
             val names = if (workSearch && extensionFilter == null && sources.isNotEmpty()) {
@@ -216,16 +274,16 @@ abstract class SearchViewModel(
             }
             val onlineCount = sources.count { !it.isLocal() }
             val budget = SearchBudget(searchExtraBudget(query.length, onlineCount))
-            val existing = state.value.items
-            val items = sources.associateWith { source ->
-                if (workSearch) {
-                    cache[SearchCacheKey(source, query, names)]?.takeIf {
-                        canReuseSearch(now - it.loadedAt, it.result.isEmpty, debounce)
-                    }?.result
-                        ?: SearchItemResult.Loading
-                } else {
-                    existing[source].takeIf { sameQuery } ?: SearchItemResult.Loading
-                }
+            val items = buildInitialSearchItems(
+                sources = sources,
+                existing = state.value.items,
+                sameQuery = sameQuery,
+                workSearch = workSearch,
+                preserveExisting = preserveExisting,
+            ) { source ->
+                cache[SearchCacheKey(source, query, names)]?.takeIf {
+                    canReuseSearch(now - it.loadedAt, it.result.isEmpty, debounce)
+                }?.result
             }
             updateItems(
                 items = items,
@@ -233,6 +291,8 @@ abstract class SearchViewModel(
                 aliases = names,
                 recheck = recheck,
                 missingChineseSources = missingChinese,
+                includeAllSources = includeAll,
+                availableAllSources = availableAll,
             )
             supervisorScope {
                 // Build the queue from the health- and language-prioritized list, not the UI's sorted map.
@@ -285,8 +345,13 @@ abstract class SearchViewModel(
                             globalSourceSearchHealth.recordSuccess(source.id, finishedAt - startedAt, finishedAt)
                         }
                     }
+                    val localManga = if (hits.titles.isEmpty()) {
+                        emptyList()
+                    } else {
+                        networkToLocalManga(hits.titles.map { it.toDomainManga(source.id) })
+                    }
                     SearchItemResult.Success(
-                        networkToLocalManga(hits.titles.map { it.toDomainManga(source.id) }),
+                        localManga,
                         incomplete = hits.incomplete,
                     )
                 }
@@ -309,6 +374,8 @@ abstract class SearchViewModel(
         aliases: List<String> = emptyList(),
         recheck: Boolean = false,
         missingChineseSources: Boolean = false,
+        includeAllSources: Boolean = false,
+        availableAllSources: Int = 0,
     ) {
         state.update {
             it.copy(
@@ -317,6 +384,8 @@ abstract class SearchViewModel(
                 searchAliases = aliases,
                 preparingSearch = preparingSearch,
                 missingChineseSources = missingChineseSources,
+                includeAllSources = includeAllSources,
+                availableAllSources = availableAllSources,
                 items = items
                     .toSortedMap(sortComparator(items)),
             )
@@ -357,10 +426,14 @@ abstract class SearchViewModel(
         val recentSearches: List<String> = emptyList(),
         val preparingSearch: Boolean = false,
         val missingChineseSources: Boolean = false,
+        val includeAllSources: Boolean = false,
+        val availableAllSources: Int = 0,
     ) {
         val progress: Int = items.count { it.value !is SearchItemResult.Loading }
         val total: Int = items.size
         val filteredItems = items.filter { (_, result) -> result.isVisible(onlyShowHasResults) }
+        val canExpandToAllSources: Boolean
+            get() = !includeAllSources && availableAllSources > 0 && submittedQuery.hasHanTitle()
     }
 
     sealed interface Dialog {
@@ -376,27 +449,79 @@ internal fun canReuseSearch(ageMs: Long, empty: Boolean, debounce: Boolean): Boo
 internal fun searchExtraBudget(queryLength: Int, onlineSources: Int): Int =
     if (queryLength <= 1) onlineSources.coerceIn(2, 4) else (onlineSources * 2).coerceIn(8, 24)
 
+internal fun isAllLanguageTag(language: String): Boolean =
+    language.trim().equals("all", ignoreCase = true)
+
+internal fun countEnabledAllSources(
+    query: String,
+    enabledSources: List<Source>,
+    workSearch: Boolean,
+    extensionFilter: String?,
+): Int = if (workSearch && extensionFilter == null && query.hasHanTitle()) {
+    enabledSources.count { !it.isLocal() && isAllLanguageTag(it.lang) }
+} else {
+    0
+}
+
+internal fun resolveIncludeAllForSearch(
+    query: String,
+    sameQuery: Boolean,
+    currentIncludeAll: Boolean,
+    expandToAll: Boolean,
+    workSearch: Boolean,
+    extensionFilter: String?,
+): Boolean = workSearch && extensionFilter == null && query.hasHanTitle() &&
+    sameQuery && (expandToAll || currentIncludeAll)
+
+internal fun buildInitialSearchItems(
+    sources: List<Source>,
+    existing: Map<Source, SearchItemResult>,
+    sameQuery: Boolean,
+    workSearch: Boolean,
+    preserveExisting: Boolean,
+    reusableCached: (Source) -> SearchItemResult.Success?,
+): Map<Source, SearchItemResult> = sources.associateWith { source ->
+    if (workSearch) {
+        if (preserveExisting && sameQuery) {
+            val previous = existing[source]
+            if (previous != null && previous !is SearchItemResult.Loading) {
+                return@associateWith previous
+            }
+        }
+        reusableCached(source) ?: SearchItemResult.Loading
+    } else {
+        existing[source].takeIf { sameQuery } ?: SearchItemResult.Loading
+    }
+}
+
 /**
  * Route enabled sources by the query script:
- * - Chinese (Han without Kana/Hangul): strictly Simplified/Traditional Chinese (`zh*`) + local only.
+ * - Chinese (Han without Kana/Hangul): strictly Simplified/Traditional Chinese (`zh*`) + local by default,
+ *   optionally adding enabled multi-language (`all`) sources when explicitly requested by the user.
  * - Japanese Kana: `ja*` + `all` + local (falling back to all sources only if none enabled).
  * - Korean Hangul: `ko*` + `all` + local (falling back to all sources only if none enabled).
  * - Other (e.g. Latin): all enabled sources.
  */
-internal fun filterSourcesForQuery(query: String, sources: List<Source>): List<Source> {
+internal fun filterSourcesForQuery(
+    query: String,
+    sources: List<Source>,
+    includeAllForHan: Boolean = false,
+): List<Source> {
     if (sources.isEmpty()) return emptyList()
     return when {
-        query.hasHanTitle() -> sources.filter { it.isLocal() || isChineseLanguageTag(it.lang) }
+        query.hasHanTitle() -> sources.filter {
+            it.isLocal() || isChineseLanguageTag(it.lang) || (includeAllForHan && isAllLanguageTag(it.lang))
+        }
         query.hasJapaneseKana() -> {
             val matched = sources.filter {
-                it.isLocal() || it.lang.equals("all", ignoreCase = true) ||
+                it.isLocal() || isAllLanguageTag(it.lang) ||
                     it.lang.lowercase(Locale.ROOT).substringBefore('-').substringBefore('_') == "ja"
             }
             if (matched.any { !it.isLocal() }) matched else sources
         }
         query.hasKoreanHangul() -> {
             val matched = sources.filter {
-                it.isLocal() || it.lang.equals("all", ignoreCase = true) ||
+                it.isLocal() || isAllLanguageTag(it.lang) ||
                     it.lang.lowercase(Locale.ROOT).substringBefore('-').substringBefore('_') == "ko"
             }
             if (matched.any { !it.isLocal() }) matched else sources

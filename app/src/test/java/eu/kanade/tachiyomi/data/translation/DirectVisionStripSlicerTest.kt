@@ -202,7 +202,7 @@ class DirectVisionStripSlicerTest {
                 targetW = 800,
                 targetH = 3200,
                 imageHash = sampleHash,
-                model = OfflineFreeVisionEngine.MODEL_ID,
+                model = "qwen3-vl-plus",
                 regionSource = RtDetrComicDetector.SOURCE_ID,
                 hasMemory = false,
                 forcePartial = true,

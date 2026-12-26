@@ -719,4 +719,166 @@ class DirectVisionValidatorTest {
         assertEquals(1, reply["names"]!!.jsonArray.size)
         assertEquals("伊芙", reply["names"]!!.jsonArray[0].jsonObject["zh"]?.jsonPrimitive?.content)
     }
+
+    @Test
+    fun `buildMarkedReplyJson marks partial and drops names on any damaged known box or invalid row`() {
+        val memory = """{"visualFacts":true,"characters":["林岚"],"fixed":{},"learned":{}}"""
+        val normalRegions = listOf(
+            DetectedBox(1, intArrayOf(40, 40, 300, 200), DirectVisionRegionDetector.KIND_TEXT_BUBBLE, 0.92f),
+            DetectedBox(2, intArrayOf(340, 40, 640, 200), DirectVisionRegionDetector.KIND_TEXT_BUBBLE, 0.90f),
+            DetectedBox(3, intArrayOf(40, 260, 300, 420), DirectVisionRegionDetector.KIND_TEXT_BUBBLE, 0.88f),
+        )
+        val validItem1 = """{"id":1,"src":"リンラン、行くよ！","zh":"林岚，出发吧！","names":[{"src":"リンラン","zh":"林岚","kind":"人物"}]}"""
+        val validItem3 = """{"id":3,"src":"了解！","zh":"收到！"}"""
+
+        fun parseMarked(raw: String, regions: List<DetectedBox> = normalRegions): Pair<JsonObject, DirectVisionValidator.MarkedStats> {
+            var stats: DirectVisionValidator.MarkedStats? = null
+            val encoded = DirectVisionValidator.buildMarkedReplyJson(
+                rawModelText = raw,
+                detectedRegions = regions,
+                w = 800,
+                h = 1200,
+                imageHash = sampleHash,
+                model = "fictional-vl-1",
+                regionSource = RtDetrComicDetector.SOURCE_ID,
+                memoryJson = memory,
+                onReport = { stats = it },
+            )
+            return json.parseToJsonElement(encoded).jsonObject to stats!!
+        }
+
+        // 1. Oversized zh on a single known box -> must be partial=true and empty names
+        val longZh = "译".repeat(501)
+        val (overZhReply, overZhStats) = parseMarked("""{"items":[$validItem1,{"id":2,"src":"长句","zh":"$longZh"},$validItem3]}""")
+        assertEquals(true, overZhReply["partial"]?.jsonPrimitive?.boolean)
+        assertEquals(0, overZhReply["names"]!!.jsonArray.size)
+        assertNull(overZhReply["observations"])
+        assertEquals(1, overZhStats.malformed)
+        assertEquals(0, overZhStats.namesCollected)
+
+        // 2. Oversized src on a known box -> must be partial=true
+        val longSrc = "a".repeat(501)
+        val (overSrcReply, overSrcStats) = parseMarked("""{"items":[$validItem1,{"id":2,"src":"$longSrc","zh":"短译"}]}""")
+        assertEquals(true, overSrcReply["partial"]?.jsonPrimitive?.boolean)
+        assertEquals(0, overSrcReply["names"]!!.jsonArray.size)
+        assertEquals(1, overSrcStats.malformed)
+
+        // 3. Missing zh field (distinct from explicit "zh":"") -> must be partial=true
+        val (missingZhReply, missingZhStats) = parseMarked("""{"items":[$validItem1,{"id":2,"src":"缺失译文字段"},$validItem3]}""")
+        assertEquals(true, missingZhReply["partial"]?.jsonPrimitive?.boolean)
+        assertEquals(0, missingZhReply["names"]!!.jsonArray.size)
+        assertEquals(1, missingZhStats.malformed)
+        assertEquals(0, missingZhStats.filteredEmpty)
+
+        // 4. Non-string / null zh field -> must be partial=true
+        val (nullZhReply, nullZhStats) = parseMarked("""{"items":[$validItem1,{"id":2,"src":"空值译文","zh":null}]}""")
+        assertEquals(true, nullZhReply["partial"]?.jsonPrimitive?.boolean)
+        assertEquals(0, nullZhReply["names"]!!.jsonArray.size)
+        assertEquals(1, nullZhStats.malformed)
+        assertEquals(0, nullZhStats.filteredEmpty)
+
+        // 5. Invalid non-object row -> must be partial=true
+        val (badRowReply, badRowStats) = parseMarked("""{"items":[$validItem1,"corrupted-row",$validItem3]}""")
+        assertEquals(true, badRowReply["partial"]?.jsonPrimitive?.boolean)
+        assertEquals(0, badRowReply["names"]!!.jsonArray.size)
+        assertEquals(1, badRowStats.malformed)
+
+        // 6. Missing required id field on a row -> must be partial=true (not tolerated as extra unknownId)
+        val (missingIdReply, missingIdStats) = parseMarked("""{"items":[$validItem1,{"src":"漏编号","zh":"没有编号"},$validItem3]}""")
+        assertEquals(true, missingIdReply["partial"]?.jsonPrimitive?.boolean)
+        assertEquals(0, missingIdReply["names"]!!.jsonArray.size)
+        assertEquals(1, missingIdStats.malformed)
+        assertEquals(0, missingIdStats.unknownId)
+
+        // 7. Invalid box on a known region (too small / inverted / wrong length) -> must be partial=true
+        val badBoxRegions = listOf(
+            DetectedBox(1, intArrayOf(40, 40, 300, 200), DirectVisionRegionDetector.KIND_TEXT_BUBBLE, 0.92f),
+            DetectedBox(2, intArrayOf(200, 200, 150, 260), DirectVisionRegionDetector.KIND_TEXT_BUBBLE, 0.90f),
+            DetectedBox(3, intArrayOf(40, 260, 300, 420), DirectVisionRegionDetector.KIND_TEXT_BUBBLE, 0.88f),
+        )
+        val (badBoxReply, badBoxStats) = parseMarked(
+            """{"items":[$validItem1,{"id":2,"src":"坏框","zh":"倒置坐标"},$validItem3]}""",
+            regions = badBoxRegions,
+        )
+        assertEquals(true, badBoxReply["partial"]?.jsonPrimitive?.boolean)
+        assertEquals(0, badBoxReply["names"]!!.jsonArray.size)
+        assertEquals(1, badBoxStats.malformed)
+
+        val shortBoxRegions = listOf(
+            DetectedBox(1, intArrayOf(40, 40, 300, 200), DirectVisionRegionDetector.KIND_TEXT_BUBBLE, 0.92f),
+            DetectedBox(2, intArrayOf(10, 10, 100), DirectVisionRegionDetector.KIND_TEXT_BUBBLE, 0.90f),
+        )
+        val (shortBoxReply, shortBoxStats) = parseMarked(
+            """{"items":[$validItem1,{"id":2,"src":"缺边","zh":"三元素坐标"}]}""",
+            regions = shortBoxRegions,
+        )
+        assertEquals(true, shortBoxReply["partial"]?.jsonPrimitive?.boolean)
+        assertEquals(1, shortBoxStats.malformed)
+    }
+
+    @Test
+    fun `buildMarkedReplyJson preserves explicit empty sfx dedup and tolerated extra unknown ids without false partial`() {
+        val detected = listOf(
+            DetectedBox(1, intArrayOf(40, 40, 260, 180), DirectVisionRegionDetector.KIND_TEXT_FREE, 0.78f),
+            DetectedBox(2, intArrayOf(300, 40, 620, 220), DirectVisionRegionDetector.KIND_TEXT_BUBBLE, 0.93f),
+            DetectedBox(3, intArrayOf(40, 260, 260, 420), DirectVisionRegionDetector.KIND_TEXT_BUBBLE, 0.85f),
+            DetectedBox(4, intArrayOf(300, 260, 620, 420), DirectVisionRegionDetector.KIND_TEXT_BUBBLE, 0.87f),
+        )
+        // Explicit empty SFX on id=1, valid id=2 with duplicate id=2, omitted id=3, 1 extra unknown id=9
+        val raw = """
+            {
+              "items": [
+                {"id": 1, "src": "ドンッ", "zh": ""},
+                {"id": 2, "src": "カイト、待って！", "zh": "凯特，等等！", "names": [{"src": "カイト", "zh": "凯特", "kind": "人物"}]},
+                {"id": 2, "src": "重复项", "zh": "忽略重复"},
+                {"id": 4, "src": "急ごう！", "zh": "快走！"},
+                {"id": 9, "src": "多余编号", "zh": "容忍少量未知编号"}
+              ]
+            }
+        """.trimIndent()
+
+        var stats: DirectVisionValidator.MarkedStats? = null
+        val reply = json.parseToJsonElement(
+            DirectVisionValidator.buildMarkedReplyJson(
+                rawModelText = raw,
+                detectedRegions = detected,
+                w = 800,
+                h = 1200,
+                imageHash = sampleHash,
+                model = "fictional-vl-1",
+                regionSource = RtDetrComicDetector.SOURCE_ID,
+                memoryJson = """{"visualFacts":true,"fixed":{},"learned":{}}""",
+                onReport = { stats = it },
+            ),
+        ).jsonObject
+
+        assertEquals(false, reply["partial"]?.jsonPrimitive?.boolean)
+        assertEquals(2, reply["groups"]!!.jsonArray.size)
+        assertEquals(1, reply["names"]!!.jsonArray.size)
+        assertEquals(1, stats?.filteredEmpty)
+        assertEquals(1, stats?.duplicateId)
+        assertEquals(1, stats?.unknownId)
+        assertEquals(0, stats?.malformed)
+        assertEquals(1, stats?.namesCollected)
+    }
+
+    @Test
+    fun `buildMarkedReplyJson does not misclassify all-damaged rows as blank page`() {
+        val detected = listOf(
+            DetectedBox(1, intArrayOf(40, 40, 260, 180), DirectVisionRegionDetector.KIND_TEXT_BUBBLE, 0.90f),
+        )
+        val ex = assertThrows(DirectVisionException::class.java) {
+            DirectVisionValidator.buildMarkedReplyJson(
+                rawModelText = """{"items":[{"id":1,"src":"没有译文字段"}]}""",
+                detectedRegions = detected,
+                w = 800,
+                h = 1200,
+                imageHash = sampleHash,
+                model = "fictional-vl-1",
+                regionSource = RtDetrComicDetector.SOURCE_ID,
+                memoryJson = null,
+            )
+        }
+        assertFalse(ex.userMessage.contains("本页没有识别到可译文字"))
+    }
 }

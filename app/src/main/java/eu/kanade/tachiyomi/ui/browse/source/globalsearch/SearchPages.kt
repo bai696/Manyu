@@ -29,7 +29,7 @@ internal suspend fun collectSearchPages(
     val exact = (names + query).mapTo(hashSetOf(), ::titleKey)
     val normalizedQuery = normalizedTitle(query)
     val normalizedAliases = (names + query).map(::normalizedTitle).filter { it.isNotEmpty() }.distinct()
-    val titles = linkedMapOf<String, SManga>()
+    val titles = linkedMapOf<String, Pair<SManga, Int>>()
     var incomplete = false
     var attempts = 0
     var matched = false
@@ -37,11 +37,9 @@ internal suspend fun collectSearchPages(
     var relevantCount = 0
 
     fun isRelevantTitle(title: String): Boolean {
-        val key = titleKey(title)
-        if (key in exact) return true
         val norm = normalizedTitle(title)
         if (norm.isEmpty()) return false
-        return normalizedAliases.any { alias -> alias in norm || norm in alias }
+        return normalizedAliases.any { alias -> alias in norm || (norm.length >= 2 && norm in alias) }
     }
 
     fun needsFallback() = primary != fallback && (!anyExact || (preferHan && fallback.hasHanTitle()))
@@ -74,12 +72,17 @@ internal suspend fun collectSearchPages(
             val hit = titleKey(item.title) in exact
             if (hit) anyExact = true
             val preferred = hit && (!preferHan || item.title.hasHanTitle())
+            val rank = when {
+                !hit -> 2
+                !preferred -> 1
+                else -> 0
+            }
             val previous = titles[item.url]
             if (previous == null) {
-                if (isRelevantTitle(item.title)) relevantCount++
-                titles[item.url] = item
-            } else if (preferred || (hit && titleKey(previous.title) !in exact)) {
-                titles[item.url] = item
+                if (hit || isRelevantTitle(item.title)) relevantCount++
+                titles[item.url] = item to rank
+            } else if (rank == 0 || rank < previous.second) {
+                titles[item.url] = item to rank
             }
             if (preferred) matched = true
         }
@@ -105,12 +108,6 @@ internal suspend fun collectSearchPages(
         }
     }
     // Reserve room for late exact hits before applying the per-source storage cap.
-    val ranked = titles.values.sortedBy {
-        when {
-            titleKey(it.title) !in exact -> 2
-            preferHan && !it.title.hasHanTitle() -> 1
-            else -> 0
-        }
-    }
-    return PageHits(ranked.take(60), incomplete)
+    val ranked = titles.values.sortedBy { it.second }.take(60).map { it.first }
+    return PageHits(ranked, incomplete)
 }

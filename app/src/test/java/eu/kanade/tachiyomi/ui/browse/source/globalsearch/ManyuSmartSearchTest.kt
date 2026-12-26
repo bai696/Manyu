@@ -157,6 +157,10 @@ class ManyuSmartSearchTest {
             filterSourcesForQuery("鬼滅之刃", sources),
         )
         assertEquals(
+            listOf(local, zh, zhHans, zhHant, zhTw, all),
+            filterSourcesForQuery("一人之下", sources, includeAllForHan = true),
+        )
+        assertEquals(
             listOf(local, all, ja),
             filterSourcesForQuery("ワンピース", sources),
         )
@@ -165,6 +169,182 @@ class ManyuSmartSearchTest {
             filterSourcesForQuery("나 혼자만 레벨업", sources),
         )
         assertEquals(sources, filterSourcesForQuery("One Piece", sources))
+    }
+
+    @Test
+    fun manualExpandToAllSourcesOnlyAddsEnabledAllSourcesAndKeepsChineseQuery() {
+        fun fakeSource(id: Long, lang: String): Source = mockk<Source>().apply {
+            every { this@apply.id } returns id
+            every { this@apply.lang } returns lang
+            every { this@apply.name } returns "S$id-$lang"
+        }
+        val local = fakeSource(LocalSource.ID, "other")
+        val zh = fakeSource(1L, "zh")
+        val allLower = fakeSource(2L, "all")
+        val allUpper = fakeSource(3L, "ALL")
+        val en = fakeSource(4L, "en")
+        val ja = fakeSource(5L, "ja")
+        val ko = fakeSource(6L, "ko")
+        val enabled = listOf(local, zh, allLower, allUpper, en, ja, ko)
+
+        // Default remains strictly zh* + local.
+        assertEquals(listOf(local, zh), filterSourcesForQuery("一人之下", enabled))
+        // Manual expand adds enabled `all` sources only, never en/ja/ko.
+        assertEquals(listOf(local, zh, allLower, allUpper), filterSourcesForQuery("一人之下", enabled, includeAllForHan = true))
+        // Without zh* or all sources, expansion never leaks to en/ja/ko.
+        assertEquals(listOf(local), filterSourcesForQuery("一人之下", listOf(local, en, ja, ko), includeAllForHan = true))
+        // Without zh* sources, expansion can still search enabled `all` sources only.
+        assertEquals(listOf(allLower), filterSourcesForQuery("一人之下", listOf(allLower, en, ja), includeAllForHan = true))
+
+        // Expanded `all` queries must still use the original Chinese query and never inject "The Outcast".
+        val chineseNames = SearchMetadata.resolveChineseOnly("一人之下")
+        assertTrue(chineseNames.none { it.equals("The Outcast", ignoreCase = true) })
+        assertEquals("一人之下", preferredQuery("一人之下", "all", chineseNames))
+        assertEquals("一人之下", preferredQuery("一人之下", "ALL", chineseNames))
+        assertEquals("一人之下", fallbackQuery("一人之下", "一人之下", "all", chineseNames))
+        assertEquals("转生成史莱姆", preferredQuery("转生成史莱姆", "all", SearchMetadata.resolveChineseOnly("转生成史莱姆")))
+
+        // Even if an expanded `all` source returns "The Outcast", Chinese-only aliases keep it out of best/related.
+        val allChineseHit = variant(10, "一人之下", null).copy(language = "all")
+        val allEnglishNoise = variant(11, "The Outcast", null).copy(language = "all")
+        val expandedRanked = rankSearchWorks("一人之下", listOf(allEnglishNoise, allChineseHit), chineseNames)
+        assertEquals(0, expandedRanked.single { it.work.representative == allChineseHit }.relevance)
+        assertEquals(4, expandedRanked.single { it.work.representative == allEnglishNoise }.relevance)
+
+        // Disabled/filtered-out sources, extension filters, and normal search are unaffected.
+        assertEquals(2, countEnabledAllSources("一人之下", enabled, workSearch = true, extensionFilter = null))
+        assertEquals(0, countEnabledAllSources("一人之下", listOf(local, zh, en), workSearch = true, extensionFilter = null))
+        assertEquals(0, countEnabledAllSources("一人之下", enabled, workSearch = true, extensionFilter = "pkg.ext"))
+        assertEquals(0, countEnabledAllSources("一人之下", enabled, workSearch = false, extensionFilter = null))
+        assertEquals(0, countEnabledAllSources("One Piece", enabled, workSearch = true, extensionFilter = null))
+        assertEquals(0, countEnabledAllSources("鬼滅の刃", enabled, workSearch = true, extensionFilter = null))
+    }
+
+    @Test
+    fun expandStateResetsOnQueryChangeAndPreservesExistingResultsWithoutRequeryingSucceededSources() {
+        fun fakeSource(id: Long, lang: String): Source = mockk<Source>().apply {
+            every { this@apply.id } returns id
+            every { this@apply.lang } returns lang
+            every { this@apply.name } returns "S$id-$lang"
+        }
+        val local = fakeSource(LocalSource.ID, "other")
+        val zhHit = fakeSource(1L, "zh")
+        val zhEmpty = fakeSource(2L, "zh-Hant")
+        val zhPartial = fakeSource(3L, "zh")
+        val zhFailed = fakeSource(4L, "zh")
+        val zhStillLoading = fakeSource(5L, "zh")
+        val allNew = fakeSource(6L, "all")
+
+        val hitManga = Manga.create().copy(id = 101L, title = "一人之下", url = "/101", source = zhHit.id)
+        val partialManga = Manga.create().copy(id = 102L, title = "一人之下", url = "/102", source = zhPartial.id)
+        val localResult = SearchItemResult.Success(emptyList())
+        val zhHitResult = SearchItemResult.Success(listOf(hitManga))
+        val zhEmptyResult = SearchItemResult.Success(emptyList())
+        val zhPartialResult = SearchItemResult.Success(listOf(partialManga), incomplete = true)
+        val zhFailedResult = SearchItemResult.Error(IllegalStateException("timeout"))
+
+        val existing = mapOf(
+            local to localResult,
+            zhHit to zhHitResult,
+            zhEmpty to zhEmptyResult,
+            zhPartial to zhPartialResult,
+            zhFailed to zhFailedResult,
+            zhStillLoading to SearchItemResult.Loading,
+        )
+        val expandedSources = listOf(local, zhHit, zhEmpty, zhPartial, zhFailed, zhStillLoading, allNew)
+
+        val merged = buildInitialSearchItems(
+            sources = expandedSources,
+            existing = existing,
+            sameQuery = true,
+            workSearch = true,
+            preserveExisting = true,
+            reusableCached = { null },
+        )
+        // Existing completed results (non-empty, empty, partial, error) are kept; only still-loading and new `all` fetch.
+        assertEquals(localResult, merged[local])
+        assertEquals(zhHitResult, merged[zhHit])
+        assertEquals(zhEmptyResult, merged[zhEmpty])
+        assertEquals(zhPartialResult, merged[zhPartial])
+        assertEquals(zhFailedResult, merged[zhFailed])
+        assertEquals(SearchItemResult.Loading, merged[zhStillLoading])
+        assertEquals(SearchItemResult.Loading, merged[allNew])
+        assertEquals(listOf(zhStillLoading, allNew), expandedSources.filter { merged[it] == SearchItemResult.Loading })
+
+        // Normal (non-work) search keeps its exact existing behavior.
+        val normalSearch = buildInitialSearchItems(
+            sources = listOf(zhHit, allNew),
+            existing = mapOf(zhHit to zhHitResult),
+            sameQuery = true,
+            workSearch = false,
+            preserveExisting = false,
+            reusableCached = { null },
+        )
+        assertEquals(zhHitResult, normalSearch[zhHit])
+        assertEquals(SearchItemResult.Loading, normalSearch[allNew])
+
+        // Expansion state resets when keyword changes, persists on same-query retry, and stays off for extensionFilter/normal search.
+        assertTrue(resolveIncludeAllForSearch("一人之下", sameQuery = true, currentIncludeAll = false, expandToAll = true, workSearch = true, extensionFilter = null))
+        assertTrue(resolveIncludeAllForSearch("一人之下", sameQuery = true, currentIncludeAll = true, expandToAll = false, workSearch = true, extensionFilter = null))
+        assertFalse(resolveIncludeAllForSearch("海贼王", sameQuery = false, currentIncludeAll = true, expandToAll = false, workSearch = true, extensionFilter = null))
+        assertFalse(resolveIncludeAllForSearch("海贼王", sameQuery = false, currentIncludeAll = true, expandToAll = true, workSearch = true, extensionFilter = null))
+        assertFalse(resolveIncludeAllForSearch("一人之下", sameQuery = true, currentIncludeAll = false, expandToAll = true, workSearch = true, extensionFilter = "pkg.ext"))
+        assertFalse(resolveIncludeAllForSearch("一人之下", sameQuery = true, currentIncludeAll = false, expandToAll = true, workSearch = false, extensionFilter = null))
+        assertFalse(resolveIncludeAllForSearch("One Piece", sameQuery = true, currentIncludeAll = false, expandToAll = true, workSearch = true, extensionFilter = null))
+    }
+
+    @Test
+    fun expandEntryVisibilityCoversMissingChineseEmptyAndPopulatedResults() {
+        // Missing Chinese sources + enabled all sources -> visible.
+        assertTrue(
+            SearchViewModel.State(
+                submittedQuery = "一人之下",
+                missingChineseSources = true,
+                availableAllSources = 1,
+                includeAllSources = false,
+            ).canExpandToAllSources,
+        )
+        // Empty Chinese results + enabled all sources -> visible.
+        assertTrue(
+            SearchViewModel.State(
+                submittedQuery = "一人之下",
+                missingChineseSources = false,
+                availableAllSources = 2,
+                includeAllSources = false,
+            ).canExpandToAllSources,
+        )
+        // Already expanded -> hidden.
+        assertFalse(
+            SearchViewModel.State(
+                submittedQuery = "一人之下",
+                availableAllSources = 2,
+                includeAllSources = true,
+            ).canExpandToAllSources,
+        )
+        // No enabled all sources -> hidden.
+        assertFalse(
+            SearchViewModel.State(
+                submittedQuery = "一人之下",
+                missingChineseSources = true,
+                availableAllSources = 0,
+                includeAllSources = false,
+            ).canExpandToAllSources,
+        )
+        // Non-Han or blank query -> hidden.
+        assertFalse(
+            SearchViewModel.State(
+                submittedQuery = "One Piece",
+                availableAllSources = 2,
+                includeAllSources = false,
+            ).canExpandToAllSources,
+        )
+        assertFalse(
+            SearchViewModel.State(
+                submittedQuery = "",
+                availableAllSources = 2,
+                includeAllSources = false,
+            ).canExpandToAllSources,
+        )
     }
 
     @Test
@@ -211,6 +391,14 @@ class ManyuSmartSearchTest {
             MangasPage(listOf(item("完全无关第${page}页")), hasNextPage = true)
         }
         assertEquals(listOf(1, 2), noisyCalls)
+
+        // Single-character unrelated titles do not count as relevant hits for multi-char queries.
+        val singleCharNoiseCalls = mutableListOf<Int>()
+        collectSearchPages("进击的巨人", "进击的巨人", emptyList(), SearchBudget()) { _, page ->
+            singleCharNoiseCalls.add(page)
+            MangasPage(listOf(item("的"), item("之"), item("人")), hasNextPage = true)
+        }
+        assertEquals(listOf(1, 2), singleCharNoiseCalls)
     }
 
     @Test

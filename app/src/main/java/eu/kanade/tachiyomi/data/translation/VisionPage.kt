@@ -52,7 +52,6 @@ internal object VisionPage {
     @Volatile private var currentMode = VisionMode.DIRECT_API
     @Volatile private var directConfig = DirectVisionConfig()
     @Volatile private var directCapacity = DirectVisionConfig.DEFAULT_CONCURRENCY
-    @Volatile private var offlineSourceLang = OfflineSourceLang.AUTO
 
     fun isDirectMode(): Boolean = currentMode == VisionMode.DIRECT_API
 
@@ -62,20 +61,17 @@ internal object VisionPage {
     fun activeTarget(): VisionTarget? = when (currentMode) {
         VisionMode.PC_ASSISTANT -> paired?.let { VisionTarget.PcAssistant(it.first, it.second) }
         VisionMode.DIRECT_API -> directConfig.takeIf { it.isReady }?.let { VisionTarget.DirectApi(it) }
-        VisionMode.OFFLINE_FREE -> VisionTarget.OfflineFree(offlineSourceLang)
     }
 
     fun effectiveCapacity(): Int = when (currentMode) {
         VisionMode.PC_ASSISTANT -> capacity
         VisionMode.DIRECT_API -> minOf(directConfig.concurrency, directCapacity)
             .coerceIn(DirectVisionConfig.MIN_CONCURRENCY, DirectVisionConfig.MAX_CONCURRENCY)
-        VisionMode.OFFLINE_FREE -> 1
     }
 
     fun activeModelName(): String = when (currentMode) {
         VisionMode.PC_ASSISTANT -> model
         VisionMode.DIRECT_API -> directConfig.model
-        VisionMode.OFFLINE_FREE -> OfflineFreeVisionEngine.MODEL_ID
     }
 
     class LinkLost(val address: String, val wasSafe: Boolean, cause: Exception) :
@@ -97,11 +93,10 @@ internal object VisionPage {
         is VisionTarget.DirectApi -> withContext(Dispatchers.IO) {
             DirectVisionClient().probeReachable(target.config)
         }
-        is VisionTarget.OfflineFree -> true
     }
 
     @Volatile private var revision = 0L
-    @Volatile private var cacheEpoch = 0L
+    private val cacheGate = VisionCacheGate()
     @Volatile private var loaded = false
     @Volatile private var persisted = false
 
@@ -112,7 +107,6 @@ internal object VisionPage {
             val cfg = DirectVisionStore.loadConfig(c)
             directConfig = cfg
             directCapacity = cfg.concurrency
-            offlineSourceLang = DirectVisionStore.loadOfflineLang(c)
         }
         try {
             val value = PairVault.read(c)
@@ -137,18 +131,6 @@ internal object VisionPage {
         currentMode = mode
         revision++
         runCatching { DirectVisionStore.saveMode(c, mode) }
-    }
-
-    @Synchronized fun selectOfflineMode(c: Context, lang: OfflineSourceLang) {
-        val changed = currentMode != VisionMode.OFFLINE_FREE || offlineSourceLang != lang
-        currentMode = VisionMode.OFFLINE_FREE
-        offlineSourceLang = lang
-        loaded = true
-        if (changed) revision++
-        runCatching {
-            DirectVisionStore.saveMode(c, VisionMode.OFFLINE_FREE)
-            DirectVisionStore.saveOfflineLang(c, lang)
-        }
     }
 
     @Synchronized fun saveDirectConfig(c: Context, config: DirectVisionConfig, activate: Boolean = true): Boolean {
@@ -360,114 +342,6 @@ internal object VisionPage {
         )
     }
 
-    @Suppress("DEPRECATION")
-    private suspend fun translateTallStripOffline(
-        a: ReaderActivity,
-        page: ReaderPage,
-        visionTarget: VisionTarget.OfflineFree,
-        rawW: Int,
-        rawH: Int,
-        targetW: Int,
-        targetH: Int,
-        imageHash: String,
-        mangaSourceLang: String,
-        glossaryTerms: List<Pair<String, String>>,
-        automatic: Boolean,
-        allowed: () -> Boolean,
-        phase: (String) -> Unit,
-    ): String? {
-        val open = page.stream ?: return null
-        val decoder = runCatching {
-            open().use { BitmapRegionDecoder.newInstance(it, false) }
-        }.getOrNull() ?: return null
-
-        val slices = DirectVisionStripSlicer.planStripSlices(rawW, rawH)
-        if (slices.size <= 1) {
-            decoder.recycle()
-            return null
-        }
-
-        val sampleSize = if (rawW > 1440) 2 else 1
-        val collected = mutableListOf<DirectVisionStripSlicer.SliceReply>()
-        var anyDecodeError = false
-        try {
-            for ((idx, range) in slices.withIndex()) {
-                currentCoroutineContext().ensureActive()
-                if (automatic && (!allowed() || activeTarget() != visionTarget)) return null
-
-                val (y0, y1) = range
-                val rawSliceH = y1 - y0
-                phase("离线条漫 ${idx + 1}/${slices.size}")
-                val result = bitmapGate.withLock {
-                    val opts = BitmapFactory.Options().apply {
-                        inSampleSize = sampleSize
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
-                    }
-                    val sliceBmp = runCatching {
-                        decoder.decodeRegion(Rect(0, y0, rawW, y1), opts)
-                    }.getOrNull()
-                    if (sliceBmp == null) {
-                        anyDecodeError = true
-                        return@withLock null
-                    }
-                    try {
-                        val sw = sliceBmp.width
-                        val sh = sliceBmp.height
-                        val sliceReply = try {
-                            OfflineFreeVisionEngine.translatePage(
-                                context = a,
-                                bitmap = sliceBmp,
-                                imageHash = imageHash,
-                                sourceLangPref = visionTarget.sourceLang,
-                                mangaSourceLang = mangaSourceLang,
-                                leftToRight = true,
-                                glossaryTerms = glossaryTerms,
-                                onPhase = { p -> phase("条漫 ${idx + 1}/${slices.size} · $p") },
-                            )
-                        } catch (e: DirectVisionException) {
-                            if (e.userMessage == "本页没有识别到可译文字") null else throw e
-                        }
-                        sliceReply?.let { Triple(sw, sh, it) }
-                    } finally {
-                        sliceBmp.recycle()
-                    }
-                } ?: continue
-
-                collected.add(
-                    DirectVisionStripSlicer.SliceReply(
-                        y0 = y0,
-                        rawSliceH = rawSliceH,
-                        sliceW = result.first,
-                        sliceH = result.second,
-                        replyJson = result.third,
-                    ),
-                )
-            }
-        } finally {
-            runCatching { decoder.recycle() }
-        }
-
-        if (collected.isEmpty()) {
-            if (anyDecodeError) {
-                throw DirectVisionException("离线条漫", "条漫切片解码失败，请重试")
-            }
-            throw DirectVisionException("离线翻译", "本页没有识别到可译文字")
-        }
-
-        return DirectVisionStripSlicer.mergeSliceReplies(
-            slices = collected,
-            rawW = rawW,
-            rawH = rawH,
-            targetW = targetW,
-            targetH = targetH,
-            imageHash = imageHash,
-            model = OfflineFreeVisionEngine.MODEL_ID,
-            regionSource = RtDetrComicDetector.SOURCE_ID,
-            hasMemory = false,
-            forcePartial = anyDecodeError,
-        )
-    }
-
     private data class SlicePrepared(
         val markedJpeg: ByteArray,
         val regions: List<DetectedBox>,
@@ -563,17 +437,21 @@ internal object VisionPage {
     fun showOriginal(context: Context, page: ReaderPage) {
         val prefs = selection(context)
         val key = slot(page)
-        val file = prefs.getString(key, null).orEmpty().removePrefix(ORIGINAL)
-        prefs.edit().putString(key, ORIGINAL + file).apply()
+        synchronized(selectionLock) {
+            val file = stripOriginalPrefix(prefs.getString(key, null))
+            prefs.edit().putString(key, ORIGINAL + file).apply()
+        }
         page.visionLayer.value = page.visionLayer.value.copy(original = true)
     }
 
     fun resumeTranslation(context: Context, page: ReaderPage) {
         val prefs = selection(context)
         val key = slot(page)
-        val file = prefs.getString(key, null).orEmpty().removePrefix(ORIGINAL)
         val layer = page.visionLayer.value
-        prefs.edit().putString(key, file.takeIf { it.isNotBlank() && layer.plan != null }).apply()
+        synchronized(selectionLock) {
+            val file = stripOriginalPrefix(prefs.getString(key, null))
+            prefs.edit().putString(key, file.takeIf { it.isNotBlank() && layer.plan != null }).apply()
+        }
         page.visionLayer.value = layer.copy(original = false)
     }
 
@@ -680,13 +558,52 @@ internal object VisionPage {
     fun measureTranslationCache(context: Context): CacheStats =
         measureTranslationCache(File(context.noBackupFilesDir, "manyu-gpt-pages"), context.cacheDir)
 
+    internal fun commitTranslationCache(
+        expectedEpoch: Long,
+        durableDir: File,
+        sourceFile: File,
+        cacheFileName: String,
+        payloadBytes: ByteArray?,
+        cached: Boolean,
+        partial: Boolean,
+        prefs: SharedPreferences,
+        slotKey: String,
+        automatic: Boolean,
+        layerOriginal: Boolean,
+        afterDiskWrite: () -> Unit = {},
+        gate: VisionCacheGate = cacheGate,
+        writeFile: (File, ByteArray) -> Unit = { target, bytes ->
+            target.writeAtomically { it.write(bytes) }
+        },
+        copyFile: (File, File) -> Unit = { src, dest ->
+            dest.writeAtomically { out -> src.inputStream().use { it.copyTo(out) } }
+        },
+    ): Boolean {
+        if (partial || (!cached && payloadBytes == null)) return false
+        return gate.commitIfCurrent(expectedEpoch) {
+            val dest = File(durableDir, cacheFileName)
+            if (!cached) {
+                writeFile(dest, requireNotNull(payloadBytes))
+                afterDiskWrite()
+            } else if (sourceFile != dest && !dest.isFile && sourceFile.isFile) {
+                runCatching { copyFile(sourceFile, dest) }
+            }
+            synchronized(selectionLock) {
+                val hiddenNow = layerOriginal || prefs.getString(slotKey, null)?.startsWith(ORIGINAL) == true
+                if (!automatic || !hiddenNow) {
+                    prefs.edit().putString(slotKey, cacheFileName).apply()
+                }
+            }
+        }
+    }
+
     internal fun clearTranslationCache(
         durableDir: File,
         cacheDir: File,
         prefs: SharedPreferences,
         mangaId: Long? = null,
-    ): Int {
-        cacheEpoch++
+        gate: VisionCacheGate = cacheGate,
+    ): Int = gate.clear {
         var deleted = 0
         if (mangaId == null) {
             for (dir in listOf(durableDir, cacheDir)) {
@@ -697,7 +614,7 @@ internal object VisionPage {
             synchronized(selectionLock) {
                 prefs.edit().clear().apply()
             }
-            return deleted
+            return@clear deleted
         }
 
         val prefix = "$mangaId:"
@@ -738,7 +655,7 @@ internal object VisionPage {
                 }
             }
         }
-        return deleted
+        deleted
     }
 
     fun clearTranslationCache(context: Context, mangaId: Long? = null): Int =
@@ -749,28 +666,10 @@ internal object VisionPage {
             mangaId = mangaId,
         )
 
-    internal fun offlineCacheKey(
-        sourceLang: OfflineSourceLang,
-        mangaId: Long,
-        hasTerms: Boolean,
-        visionRevision: String,
-    ): String = if (hasTerms) {
-        "offline-v1-${sourceLang.id}-$mangaId-$visionRevision"
-    } else {
-        "offline-v1-${sourceLang.id}"
-    }
-
-    internal fun offlineRestorePrefixes(
-        mangaId: Long,
-        hasTerms: Boolean,
-        visionRevision: String,
-    ): List<String> = OfflineSourceLang.entries.map { lang ->
-        offlineCacheKey(lang, mangaId, hasTerms, visionRevision)
-    }
-
     // Rebuild only a previously selected page. Never send an image or record memory here.
     suspend fun restore(context: Context, page: ReaderPage) {
         if (page.visionLayer.value.plan != null) return
+        val startEpoch = cacheGate.captureEpoch()
         val app = context.applicationContext
         val key = slot(page)
         try {
@@ -780,16 +679,13 @@ internal object VisionPage {
             val (plan, review) = withContext(Dispatchers.IO) {
                 val filename = stripOriginalPrefix(expected)
                 if (filename.isBlank()) return@withContext null
-                val isOfflineCache = filename.startsWith("vision-offline-v1-")
                 val mangaId = page.chapter.chapter.mangaId
                 val memory = VisionNames(app, mangaId)
-                val learning = memory.enabled && !isOfflineCache
+                val learning = memory.enabled
                 val store = MangaTranslationProfiles(app)
                 val profile = store.load(mangaId)
                 val hasProfile = !profile.isBlank || profile.characterNotes.isNotBlank()
-                val prefixes = if (isOfflineCache) {
-                    offlineRestorePrefixes(mangaId, profile.terms.isNotEmpty(), profile.visionRevision)
-                } else if (learning) {
+                val prefixes = if (learning) {
                     (listOf(profile.visionRevision) + store.compatible(mangaId)).map { "names-v1-$mangaId-$it" }
                 } else {
                     buildList {
@@ -811,16 +707,18 @@ internal object VisionPage {
                     val id = encode(bmp).second
                     if (prefixes.none { filename == "vision-$it-$id.json" } || hit.optString("hash") != id) return@withContext null
                     val groups = if (learning) memory.displayGroups(hit, profile) else hit.getJSONArray("groups")
-                    val direct = if (hit.has("direct")) hit.optBoolean("direct") else (isOfflineCache || isDirectMode(app))
+                    val direct = if (hit.has("direct")) hit.optBoolean("direct") else isDirectMode(app)
                     val plan = ManyuTranslation(app).vision(bmp, groups, direct = direct)
                     if (plan.cards.isEmpty()) return@withContext null
-                    keep(app, file)
+                    if (!cacheGate.commitIfCurrent(startEpoch) { keep(app, file) }) return@withContext null
                     val review = (hit.optJSONArray("review")?.length() ?: 0) > 0 ||
                         (learning && memory.missingMention(groups, profile))
                     plan to review
                 } finally { bmp.recycle() }
             } ?: return
-            if (selection(app).getString(key, null) == expected && page.visionLayer.compareAndSet(initial, initial.copy(plan = plan))) {
+            if (cacheGate.isCurrent(startEpoch) && selection(app).getString(key, null) == expected &&
+                page.visionLayer.compareAndSet(initial, initial.copy(plan = plan))
+            ) {
                 (context as? ReaderActivity)?.autoGpt?.review(page, review)
             }
         } catch (e: CancellationException) {
@@ -878,7 +776,7 @@ internal object VisionPage {
         fresh: Boolean = false, beforeCommit: suspend () -> Unit = {}, phase: (String) -> Unit,
     ): Boolean = guarded(page) {
         val requestRevision = revision
-        val startCacheEpoch = cacheEpoch
+        val startCacheEpoch = cacheGate.captureEpoch()
         if (automatic && (!allowed() || hidden(a, page) || page.visionLayer.value.plan != null)) return@guarded false
         val mangaId = page.chapter.chapter.mangaId
         val memory = VisionNames(a, mangaId)
@@ -888,23 +786,20 @@ internal object VisionPage {
         val expectedModel = when (visionTarget) {
             is VisionTarget.PcAssistant -> model
             is VisionTarget.DirectApi -> visionTarget.config.model
-            is VisionTarget.OfflineFree -> OfflineFreeVisionEngine.MODEL_ID
         }
-        val (plan, cached, savedFile, review) = withContext(Dispatchers.IO) {
+        val pageResult = withContext(Dispatchers.IO) {
             val (encoded, w, h) = bitmapGate.withLock {
                 val original = decode(page)
                 try { Triple(encode(original), original.width, original.height) } finally { original.recycle() }
             }
             val (raw, id) = encoded
             run {
-                val learning = memory.enabled && visionTarget !is VisionTarget.OfflineFree
+                val learning = memory.enabled
                 val profileStore = MangaTranslationProfiles(a)
                 val profile = profileStore.load(mangaId)
                 val hasProfile = !profile.isBlank || profile.characterNotes.isNotBlank()
                 val directWithProfileOnly = !learning && visionTarget is VisionTarget.DirectApi && hasProfile
                 val key = when {
-                    visionTarget is VisionTarget.OfflineFree ->
-                        offlineCacheKey(visionTarget.sourceLang, mangaId, profile.terms.isNotEmpty(), profile.visionRevision)
                     learning -> "names-v1-$mangaId-${profile.visionRevision}"
                     directWithProfileOnly -> "profile-v1-$mangaId-${profile.visionRevision}"
                     else -> "v1"
@@ -934,11 +829,16 @@ internal object VisionPage {
                     when {
                         cached -> "读取缓存"
                         visionTarget is VisionTarget.DirectApi -> "云端请求"
-                        visionTarget is VisionTarget.OfflineFree -> "离线翻译"
                         else -> "电脑通信"
                     },
                 )
-                val reply = if (cached) JSONObject(file.readText()) else when (visionTarget) {
+                val isDirect = visionTarget is VisionTarget.DirectApi
+                var extraction: DirectNameDiagnostics.ExtractionSummary? = null
+                if (isDirect && learning && !cached) {
+                    DirectNameDiagnostics.beginPage(id)
+                }
+                val reply = try {
+                    val parsed = if (cached) JSONObject(file.readText()) else when (visionTarget) {
                     is VisionTarget.PcAssistant -> {
                         val target = visionTarget.host
                         val secret = visionTarget.pin
@@ -1077,60 +977,14 @@ internal object VisionPage {
                         }
                         JSONObject(replyText)
                     }
-                    is VisionTarget.OfflineFree -> {
-                        val sourceLang = runCatching { a.viewModel.state.value.source?.lang.orEmpty() }.getOrDefault("").lowercase()
-                        val rawBounds = decodeRawBounds(page)
-                        val isTallWebtoon = rawBounds != null && DirectVisionStripSlicer.isTallStrip(rawBounds.first, rawBounds.second)
-                        val isEnglishOrKorean = visionTarget.sourceLang == OfflineSourceLang.ENGLISH ||
-                            visionTarget.sourceLang == OfflineSourceLang.KOREAN ||
-                            (visionTarget.sourceLang == OfflineSourceLang.AUTO && (sourceLang == "en" || sourceLang.startsWith("en-") || sourceLang == "ko" || sourceLang.startsWith("ko-")))
-                        val leftToRight = isEnglishOrKorean || isTallWebtoon
-
-                        ensureActive()
-                        if (automatic && (!allowed() || activeTarget() != visionTarget)) return@withContext null
-
-                        val replyText = try {
-                            if (isTallWebtoon && rawBounds != null) {
-                                translateTallStripOffline(
-                                    a = a,
-                                    page = page,
-                                    visionTarget = visionTarget,
-                                    rawW = rawBounds.first,
-                                    rawH = rawBounds.second,
-                                    targetW = w,
-                                    targetH = h,
-                                    imageHash = id,
-                                    mangaSourceLang = sourceLang,
-                                    glossaryTerms = profile.terms,
-                                    automatic = automatic,
-                                    allowed = allowed,
-                                    phase = phase,
-                                )
-                            } else {
-                                null
-                            } ?: bitmapGate.withLock {
-                                val original = decode(page)
-                                try {
-                                    check(original.width == w && original.height == h)
-                                    OfflineFreeVisionEngine.translatePage(
-                                        context = a,
-                                        bitmap = original,
-                                        imageHash = id,
-                                        sourceLangPref = visionTarget.sourceLang,
-                                        mangaSourceLang = sourceLang,
-                                        leftToRight = leftToRight,
-                                        glossaryTerms = profile.terms,
-                                        onPhase = phase,
-                                    )
-                                } finally {
-                                    original.recycle()
-                                }
-                            }
-                        } catch (e: DirectVisionException) {
-                            if (e.userMessage == "本页没有识别到可译文字") throw VisionFailure(e.userMessage)
-                            throw e
-                        }
-                        JSONObject(replyText)
+                    }
+                    if (isDirect && learning && !cached) {
+                        extraction = DirectNameDiagnostics.consumeExtraction(id)
+                    }
+                    parsed
+                } finally {
+                    if (isDirect && learning && !cached) {
+                        DirectNameDiagnostics.clearPage(id)
                     }
                 }
                 if (reply.has("error")) {
@@ -1143,7 +997,6 @@ internal object VisionPage {
                 ensureActive()
                 phase("本地排版")
                 val groups = if (learning) memory.displayGroups(reply, profile) else reply.getJSONArray("groups")
-                val isDirect = visionTarget is VisionTarget.DirectApi || visionTarget is VisionTarget.OfflineFree
                 val result = bitmapGate.withLock {
                     val image = decode(page)
                     try {
@@ -1152,48 +1005,137 @@ internal object VisionPage {
                     } finally { image.recycle() }
                 }
                 check(result.cards.isNotEmpty())
-                if (fresh && reply.optBoolean("partial")) error("重译结果不完整，保留原缓存")
-                if (learning && reply.optInt("namesVersion") != 1) {
-                    error("请使用自动译名版电脑助手")
+                val isPartial = reply.optBoolean("partial")
+                val namesVersion = reply.optInt("namesVersion")
+                if (fresh && isPartial) {
+                    if (isDirect && learning) {
+                        DirectNameDiagnostics.record(
+                            mangaId,
+                            DirectNameDiagnostics.diagnose(
+                                pageNumber = page.number,
+                                cached = cached,
+                                partial = true,
+                                hasNamesVersion = namesVersion == 1,
+                                cacheCleared = false,
+                                extraction = extraction,
+                            ),
+                        )
+                    }
+                    error("重译结果不完整，保留原缓存")
                 }
-                val cacheClearedMidFlight = cacheEpoch != startCacheEpoch
-                if (!cached && !reply.optBoolean("partial") && !cacheClearedMidFlight) {
+                if (learning && namesVersion != 1) {
+                    if (isDirect) {
+                        DirectNameDiagnostics.record(
+                            mangaId,
+                            DirectNameDiagnostics.diagnose(
+                                pageNumber = page.number,
+                                cached = cached,
+                                partial = isPartial,
+                                hasNamesVersion = false,
+                                cacheCleared = false,
+                                extraction = extraction,
+                            ),
+                        )
+                    }
+                    DirectNameDiagnostics.validateNamesVersion(
+                        learning = true,
+                        isDirect = isDirect,
+                        namesVersion = namesVersion,
+                    )
+                }
+                val stillCurrentBeforeSave = cacheGate.isCurrent(startCacheEpoch)
+                var recordOutcome: DirectNameDiagnostics.RecordOutcome? = null
+                var payloadBytes: ByteArray? = null
+                if (!cached && !isPartial && stillCurrentBeforeSave) {
                     if (learning) {
                         phase("保存译名")
-                        memory.record(reply, profile.terms.toMap())
+                        val fixedTerms = profile.terms.toMap()
+                        if (isDirect) {
+                            val replyNamesArr = reply.optJSONArray("names")
+                            val replyNameSrcs = if (replyNamesArr != null) {
+                                List(replyNamesArr.length()) { idx ->
+                                    replyNamesArr.optJSONObject(idx)?.optString("src").orEmpty()
+                                }.filter { it.isNotEmpty() }
+                            } else {
+                                emptyList()
+                            }
+                            val existingKeys = runCatching { memory.read() }.getOrDefault(emptyList())
+                                .filterNot { it.state == "手动观察" && it.src !in fixedTerms }
+                                .mapTo(HashSet()) { it.src }
+                            recordOutcome = DirectNameDiagnostics.classifyRecordOutcome(
+                                replyNameSrcs = replyNameSrcs,
+                                fixedKeys = fixedTerms.keys,
+                                removedKeys = memory.removedNames(),
+                                existingKeys = existingKeys,
+                            )
+                        }
+                        memory.record(reply, fixedTerms)
                     }
                     phase("保存缓存")
                     if (isDirect) reply.put("direct", true)
                     file = primary
-                    file.writeAtomically { it.write(reply.toString().toByteArray()) }
-                    if (visionTarget is VisionTarget.PcAssistant) ticket.delete()
-                } else if (cached && !cacheClearedMidFlight) keep(a, file)
-                if (learning && !reply.optBoolean("partial")) {
+                    payloadBytes = reply.toString().toByteArray()
+                }
+                val committed = commitTranslationCache(
+                    expectedEpoch = startCacheEpoch,
+                    durableDir = File(a.noBackupFilesDir, "manyu-gpt-pages"),
+                    sourceFile = file,
+                    cacheFileName = file.name,
+                    payloadBytes = payloadBytes,
+                    cached = cached,
+                    partial = isPartial,
+                    prefs = selection(a),
+                    slotKey = slot(page),
+                    automatic = automatic,
+                    layerOriginal = page.visionLayer.value.original,
+                    afterDiskWrite = { if (visionTarget is VisionTarget.PcAssistant) ticket.delete() },
+                )
+                if (isDirect && learning) {
+                    DirectNameDiagnostics.record(
+                        mangaId,
+                        DirectNameDiagnostics.diagnose(
+                            pageNumber = page.number,
+                            cached = cached,
+                            partial = isPartial,
+                            hasNamesVersion = namesVersion == 1,
+                            cacheCleared = !isPartial && !committed,
+                            extraction = extraction,
+                            outcome = recordOutcome,
+                        ),
+                    )
+                }
+                if (learning && !isPartial && committed) {
                     memory.rememberScene(chapterId, page.index, groups, page.chapter.chapter.chapterNumber.toFloat())
                 }
                 if (visionTarget is VisionTarget.PcAssistant) {
                     if (!cached && !automatic) remember(a,requestRevision,visionTarget.host,visionTarget.pin,reply.optString("model").ifBlank { null },reply.optInt("parallel",capacity))
                 }
-                if (learning && batch.enabled && !reply.optBoolean("partial")) {
+                if (learning && batch.enabled && !isPartial && committed) {
                     // Summaries should inherit the same resolved names as the rendered page.
                     batch.collect(chapterId, page.index, last, JSONObject().put("hash", id).put("groups", groups))
                     batch.resume()
                 }
-                val review = reply.optBoolean("partial") || (reply.optJSONArray("review")?.length() ?: 0) > 0 ||
+                val review = isPartial || (reply.optJSONArray("review")?.length() ?: 0) > 0 ||
                     (learning && memory.missingMention(groups, profile))
-                PageResult(result, cached, file.name.takeUnless { reply.optBoolean("partial") || cacheClearedMidFlight }, review)
+                PageResult(result, cached, isPartial, committed, review)
             }
         } ?: return@guarded false
-        if (cacheEpoch != startCacheEpoch) return@guarded cached
-        if (automatic && hidden(a, page)) return@guarded cached
-        if (savedFile != null) selection(a).edit().putString(slot(page), savedFile).apply()
-        page.visionLayer.value = VisionLayer(plan)
-        a.autoGpt.review(page, review)
-        cached
+        if ((!pageResult.partial && !pageResult.committed) || !cacheGate.isCurrent(startCacheEpoch)) {
+            return@guarded pageResult.cached
+        }
+        if (automatic && hidden(a, page)) return@guarded pageResult.cached
+        page.visionLayer.value = VisionLayer(pageResult.plan)
+        a.autoGpt.review(page, pageResult.review)
+        pageResult.cached
     }
 
-    private data class PageResult(val plan: li.joye.manyu.overlay.DrawPlan, val cached: Boolean,
-        val file: String?, val review: Boolean)
+    private data class PageResult(
+        val plan: li.joye.manyu.overlay.DrawPlan,
+        val cached: Boolean,
+        val partial: Boolean,
+        val committed: Boolean,
+        val review: Boolean,
+    )
 
     fun toggleChapterFromBar(a: ReaderActivity, chapter: ReaderChapter, page: ReaderPage) {
         val layer = page.visionLayer.value
@@ -1293,39 +1235,11 @@ internal object VisionPage {
                 } finally { if (!a.isDestroyed) waiting.dismiss() }
             }
         }
-        fun translateOffline(lang: OfflineSourceLang, fresh: Boolean = false) {
-            val waiting = AlertDialog.Builder(a).setTitle("免费离线翻译").setMessage("正在本地识别与离线翻译本页（首次需下载约 30MB 语言包）…")
-                .setCancelable(false).setNegativeButton("停止等待") { _, _ -> active?.cancel() }.show()
-            active = a.lifecycleScope.launch {
-                var phase = "本地找框"
-                try {
-                    withContext(Dispatchers.IO) { selectOfflineMode(a, lang) }
-                    val cached = process(
-                        a, page, VisionTarget.OfflineFree(lang),
-                        false, { true }, fresh = fresh,
-                    ) { p ->
-                        phase = p
-                        a.runOnUiThread {
-                            if (!a.isDestroyed && waiting.isShowing) waiting.setMessage("当前进度：$p")
-                        }
-                    }
-                    a.autoGpt.connected()
-                    note(if (cached) "已读取离线缓存" else "离线翻译完成（无需 API）")
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: VisionFailure) {
-                    note("离线翻译提示：${e.message}，已保留当前页面")
-                } catch (e: Exception) {
-                    note(explain(e, phase))
-                } finally { if (!a.isDestroyed) waiting.dismiss() }
-            }
-        }
         val currentTarget = activeTarget()
         if (quick && currentTarget != null) {
             when (currentTarget) {
                 is VisionTarget.PcAssistant -> translatePc(currentTarget.host, currentTarget.pin)
                 is VisionTarget.DirectApi -> translateDirect(currentTarget.config)
-                is VisionTarget.OfflineFree -> translateOffline(currentTarget.sourceLang)
             }
             return
         }
@@ -1337,10 +1251,6 @@ internal object VisionPage {
             id = android.view.View.generateViewId()
             text = "直连视觉 API（推荐 · 精翻）"
         }
-        val offlineRadio = android.widget.RadioButton(a).apply {
-            id = android.view.View.generateViewId()
-            text = "免费离线（无需 API · 机翻）"
-        }
         val pcRadio = android.widget.RadioButton(a).apply {
             id = android.view.View.generateViewId()
             text = "电脑 GPT 助手"
@@ -1348,12 +1258,10 @@ internal object VisionPage {
         val modeGroup = android.widget.RadioGroup(a).apply {
             orientation = android.widget.RadioGroup.VERTICAL
             addView(directRadio)
-            addView(offlineRadio)
             addView(pcRadio)
             check(
                 when (currentMode) {
                     VisionMode.DIRECT_API -> directRadio.id
-                    VisionMode.OFFLINE_FREE -> offlineRadio.id
                     VisionMode.PC_ASSISTANT -> pcRadio.id
                 },
             )
@@ -1372,6 +1280,11 @@ internal object VisionPage {
                     "本作译名记忆未开启 · 可在漫画详情「本作译名与设定」中填写固定译名或开启自动收录"
             }
         })
+        val directNameDiagView = if (memory.enabled) {
+            DirectNameDiagnostics.formatLatest(mangaId)?.let { summary ->
+                android.widget.TextView(a).apply { text = summary }.also { form.addView(it) }
+            }
+        } else null
         val batchView = if (memory.enabled && batch.enabled) {
             android.widget.TextView(a).also { form.addView(it) }
         } else null
@@ -1420,59 +1333,6 @@ internal object VisionPage {
             onCleared = { a.autoGpt.disconnected() },
         )
         form.addView(directPanel.rootView)
-
-        val offlineContainer = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
-        offlineContainer.addView(android.widget.TextView(a).apply {
-            text = "完全免费、无需 API Key：使用内置气泡检测 + 本地 OCR + 离线翻译（首次自动下载约 30MB 语言包，之后可断网使用）。\n提示：离线版为机翻水平、不含跨话自动译名；如需汉化组级精翻，随时可切回「直连视觉 API」。"
-        })
-        val offlineLangSpinner = android.widget.Spinner(a).apply {
-            adapter = android.widget.ArrayAdapter(
-                a,
-                android.R.layout.simple_spinner_dropdown_item,
-                OfflineSourceLang.entries.map { it.label },
-            )
-            setSelection(OfflineSourceLang.entries.indexOf(offlineSourceLang).coerceAtLeast(0))
-        }
-        offlineContainer.addView(offlineLangSpinner)
-        val offlineStatusView = android.widget.TextView(a).apply { text = "正在检查离线语言包状态…" }
-        val offlineDownloadBtn = android.widget.Button(a).apply { text = "预下载离线语言包" }
-        offlineContainer.addView(offlineStatusView)
-        offlineContainer.addView(offlineDownloadBtn)
-        fun selectedOfflineLang(): OfflineSourceLang =
-            OfflineSourceLang.entries.getOrElse(offlineLangSpinner.selectedItemPosition) { OfflineSourceLang.AUTO }
-        fun refreshOfflineStatus() {
-            val lang = selectedOfflineLang()
-            a.lifecycleScope.launch {
-                val status = withContext(Dispatchers.IO) { OfflineFreeVisionEngine.checkModelStatus(lang) }
-                if (!a.isDestroyed) offlineStatusView.text = status
-            }
-        }
-        offlineLangSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: android.view.View?, pos: Int, id: Long) {
-                refreshOfflineStatus()
-            }
-            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
-        }
-        offlineDownloadBtn.setOnClickListener {
-            val lang = selectedOfflineLang()
-            offlineDownloadBtn.isEnabled = false
-            offlineStatusView.text = "正在下载离线语言包（首次约 30MB）…"
-            a.lifecycleScope.launch {
-                try {
-                    val status = withContext(Dispatchers.IO) {
-                        OfflineFreeVisionEngine.predownloadModels(lang) { p ->
-                            a.runOnUiThread { if (!a.isDestroyed) offlineStatusView.text = p }
-                        }
-                    }
-                    if (!a.isDestroyed) offlineStatusView.text = status
-                } catch (e: Exception) {
-                    if (!a.isDestroyed) offlineStatusView.text = explain(e, "下载离线包")
-                } finally {
-                    if (!a.isDestroyed) offlineDownloadBtn.isEnabled = true
-                }
-            }
-        }
-        form.addView(offlineContainer)
 
         val refresh = android.widget.CheckBox(a).apply { text = "重新翻译本页（跳过缓存）" }
         form.addView(refresh)
@@ -1603,24 +1463,18 @@ internal object VisionPage {
         fun syncModeViews() {
             val selectedId = modeGroup.checkedRadioButtonId
             val directSelected = selectedId == directRadio.id
-            val offlineSelected = selectedId == offlineRadio.id
             val pcSelected = selectedId == pcRadio.id
             pcContainer.visibility = if (pcSelected) android.view.View.VISIBLE else android.view.View.GONE
             directPanel.rootView.visibility = if (directSelected) android.view.View.VISIBLE else android.view.View.GONE
-            offlineContainer.visibility = if (offlineSelected) android.view.View.VISIBLE else android.view.View.GONE
             dialog.setTitle(
-                when {
-                    directSelected -> "视觉 API 直连 · 第 ${page.number} 页"
-                    offlineSelected -> "免费离线翻译 · 第 ${page.number} 页"
-                    else -> "电脑 GPT · 第 ${page.number} 页"
-                },
+                if (directSelected) "视觉 API 直连 · 第 ${page.number} 页" else "电脑 GPT · 第 ${page.number} 页",
             )
-            batchView?.text = when {
-                directSelected -> "集中记忆 · 直连模式自动跳过"
-                offlineSelected -> "集中记忆 · 免费离线模式不启用"
-                else -> "集中记忆 · " + batch.status
+            directNameDiagView?.visibility = if (directSelected) android.view.View.VISIBLE else android.view.View.GONE
+            batchView?.text = if (directSelected) {
+                "集中记忆 · 直连模式自动跳过"
+            } else {
+                "集中记忆 · " + batch.status
             }
-            if (offlineSelected) refreshOfflineStatus()
         }
         syncModeViews()
         modeGroup.setOnCheckedChangeListener { _, _ -> syncModeViews() }
@@ -1637,11 +1491,6 @@ internal object VisionPage {
                     val cfg = directPanel.readInputConfig()
                     dialog.dismiss()
                     translateDirect(cfg, refresh.isChecked)
-                }
-                offlineRadio.id -> {
-                    val lang = selectedOfflineLang()
-                    dialog.dismiss()
-                    translateOffline(lang, refresh.isChecked)
                 }
                 else -> {
                     val host = ip.text.toString().trim()

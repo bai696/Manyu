@@ -70,6 +70,7 @@ internal fun ManyuUnifiedSearch(
             browseCategory = if (state.submittedQuery.isBlank() && extensionFilter == null) model::browseCategory else null,
             onChangeSearchQuery = viewModel::updateSearchQuery,
             onSearch = viewModel::submitSearch,
+            onExpandToAllSources = viewModel::expandSearchToAllSources,
             onClearHistory = viewModel::clearSearchHistory,
             onClickItem = { navigator.push(MangaScreen(it.id, true)) },
         )

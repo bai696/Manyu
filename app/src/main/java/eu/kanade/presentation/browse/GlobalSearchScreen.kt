@@ -1,6 +1,7 @@
 package eu.kanade.presentation.browse
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -24,6 +25,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -41,6 +43,7 @@ import eu.kanade.tachiyomi.ui.browse.source.globalsearch.SearchWork
 import eu.kanade.tachiyomi.ui.browse.source.globalsearch.SearchViewModel
 import eu.kanade.tachiyomi.ui.browse.source.globalsearch.catalogCount
 import eu.kanade.tachiyomi.ui.browse.source.globalsearch.chapterProbeTargets
+import eu.kanade.tachiyomi.ui.browse.source.globalsearch.hasSameRankedInput
 import eu.kanade.tachiyomi.ui.browse.source.globalsearch.rankSearchWorks
 import eu.kanade.tachiyomi.ui.home.ManyuBookCard
 import eu.kanade.tachiyomi.ui.home.ManyuCategory
@@ -65,6 +68,7 @@ internal fun GlobalSearchScreen(
     browseCategory: ((ManyuCategory) -> Flow<ManyuCategoryResults>)?,
     onChangeSearchQuery: (String?) -> Unit,
     onSearch: (String) -> Unit,
+    onExpandToAllSources: () -> Unit = {},
     onClearHistory: () -> Unit,
     onClickItem: (Manga) -> Unit,
 ) {
@@ -86,24 +90,34 @@ internal fun GlobalSearchScreen(
         // scrolling stay responsive while more sources report in.
         val searching = state.preparingSearch || state.progress < state.total
         var result by remember(state.submittedQuery) {
-            mutableStateOf<Pair<Map<Source, SearchItemResult>, List<SearchWork>>?>(null)
+            mutableStateOf<Triple<Map<Source, SearchItemResult>, List<String>, List<SearchWork>>?>(null)
         }
-        val hits = result?.second.orEmpty()
-        val ranking = result?.first != state.items
+        val hits = result?.third.orEmpty()
+        val ranking = result?.first !== state.items || result?.second != state.searchAliases
         LaunchedEffect(state.items, state.submittedQuery, state.searchAliases) {
             val query = state.submittedQuery
             val snapshot = state.items
+            val aliases = state.searchAliases
+            val previous = result
+            if (query.isEmpty() || snapshot.values.none { it is SearchItemResult.Success && !it.isEmpty }) {
+                result = Triple(snapshot, aliases, emptyList())
+                return@LaunchedEffect
+            }
+            if (previous != null && previous.second == aliases && hasSameRankedInput(previous.first, snapshot)) {
+                result = Triple(snapshot, aliases, previous.third)
+                return@LaunchedEffect
+            }
             val ranked = withContext(Dispatchers.Default) {
                 rankSearchWorks(
                     query,
-                    snapshot.flatMap { (source, result) ->
-                        (result as? SearchItemResult.Success)?.result.orEmpty()
+                    snapshot.flatMap { (source, item) ->
+                        (item as? SearchItemResult.Success)?.result.orEmpty()
                             .map { ManyuSearchHit(source, it).asVariant() }
                     },
-                    state.searchAliases,
+                    aliases,
                 )
             }
-            result = snapshot to ranked
+            result = Triple(snapshot, aliases, ranked)
         }
         val checkRound = state.checkRound
         var chapterCounts by remember(state.submittedQuery, checkRound) { mutableStateOf<Map<String, Int>>(emptyMap()) }
@@ -191,6 +205,8 @@ internal fun GlobalSearchScreen(
             val failed = state.items.values.any {
                 it is SearchItemResult.Error || (it is SearchItemResult.Success && it.incomplete)
             }
+            val expandAllPrimaryLabel = "扩大到多语言来源（${state.availableAllSources}）"
+            val expandAllInlineLabel = "扩大到已启用的多语言来源（${state.availableAllSources}，仍用中文原词）"
             if (noChapters && !searching && !ranking) {
                 item {
                     ManyuEmptyState(
@@ -200,9 +216,22 @@ internal fun GlobalSearchScreen(
                         onAction = { onSearch(state.submittedQuery) },
                     )
                 }
+                if (state.canExpandToAllSources) {
+                    item {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            TextButton(onClick = onExpandToAllSources) { Text(expandAllInlineLabel) }
+                        }
+                    }
+                }
             } else if (hits.isNotEmpty()) {
                 if (!searching && !ranking && failed) item {
                     TextButton(onClick = { onSearch(state.submittedQuery) }) { Text("部分结果未加载，点击重试") }
+                }
+                if (!state.preparingSearch && state.canExpandToAllSources) item {
+                    TextButton(
+                        onClick = onExpandToAllSources,
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    ) { Text(expandAllInlineLabel) }
                 }
                 item {
                     ManyuSearchResults(
@@ -218,15 +247,38 @@ internal fun GlobalSearchScreen(
                     if (state.missingChineseSources) {
                         ManyuEmptyState(
                             "未启用中文图源",
-                            "搜索中文时仅查询简体或繁体中文图源，请先在「来源」中启用中文图源。",
+                            if (state.canExpandToAllSources) {
+                                "默认仅查询简体或繁体中文图源；可在「来源」中启用中文图源，或手动扩大到已启用的多语言来源（仍用中文原词）。"
+                            } else {
+                                "搜索中文时仅查询简体或繁体中文图源，请先在「来源」中启用中文图源。"
+                            },
+                            action = expandAllPrimaryLabel.takeIf { state.canExpandToAllSources },
+                            onAction = onExpandToAllSources,
                         )
                     } else {
                         ManyuEmptyState(
                             "暂无搜索结果",
-                            if (failed) "部分搜索未完成，请重试或换一个作品名。" else "请换一个作品名重试。",
-                            action = "重试".takeIf { failed },
-                            onAction = { onSearch(state.submittedQuery) },
+                            when {
+                                failed -> "部分搜索未完成，请重试或换一个作品名。"
+                                state.canExpandToAllSources -> "中文图源未找到结果，可手动扩大到已启用的多语言来源（仍用中文原词）或换一个作品名重试。"
+                                else -> "请换一个作品名重试。"
+                            },
+                            action = when {
+                                failed -> "重试"
+                                state.canExpandToAllSources -> expandAllPrimaryLabel
+                                else -> null
+                            },
+                            onAction = {
+                                if (failed) onSearch(state.submittedQuery) else onExpandToAllSources()
+                            },
                         )
+                    }
+                }
+                if (!state.missingChineseSources && failed && state.canExpandToAllSources) {
+                    item {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            TextButton(onClick = onExpandToAllSources) { Text(expandAllInlineLabel) }
+                        }
                     }
                 }
             }

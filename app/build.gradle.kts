@@ -55,8 +55,8 @@ android {
     defaultConfig {
         applicationId = "local.manyu.reader"
 
-        versionCode = 55
-        versionName = "0.2.0-v8.4"
+        versionCode = 56
+        versionName = "0.2.0-v8.5"
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
         buildConfigField("boolean", "UPDATER_ENABLED", "false")
@@ -354,12 +354,6 @@ dependencies {
 
     // String similarity
     implementation(libs.stringSimilarity)
-
-    // Offline free mode: ML Kit bundled OCR (JA/KO/Latin) + on-demand offline translation
-    implementation(libs.mlkit.text.recognition)
-    implementation(libs.mlkit.text.recognition.japanese)
-    implementation(libs.mlkit.text.recognition.korean)
-    implementation(libs.mlkit.translate)
 
     // GraphQL generation
     implementation(libs.apollo)

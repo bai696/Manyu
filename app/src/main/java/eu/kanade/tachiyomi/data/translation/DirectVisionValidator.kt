@@ -107,6 +107,12 @@ internal object DirectVisionValidator {
         val evidence: String,
     )
 
+    private class NameCollectCounters(
+        var rawCandidates: Int = 0,
+        var filtered: Int = 0,
+        var deduplicated: Int = 0,
+    )
+
     private data class ObservationEntry(
         val subject: String,
         val field: String,
@@ -155,6 +161,7 @@ internal object DirectVisionValidator {
         val groups = mutableListOf<ValidGroup>()
         val evidenceRows = mutableListOf<EvidenceRow>()
         val names = if (hasMemory) mutableListOf<NameEntry>() else null
+        val nameCounters = if (hasMemory) NameCollectCounters() else null
         var invalid = 0
         var skipped = 0
         var adjusted = 0
@@ -223,12 +230,12 @@ internal object DirectVisionValidator {
                 evidenceRows.add(EvidenceRow(src, zh, row["facts"] as? JsonArray))
             }
             if (names != null && names.size < MAX_NAMES) {
-                collectNames(row, src, zh, names)
+                collectNames(row, src, zh, names, nameCounters)
             }
         }
 
         if (names != null && names.size < MAX_NAMES) {
-            collectTopLevelNames(root, groups, names)
+            collectTopLevelNames(root, groups, names, nameCounters)
         }
 
         val stats = Stats(rows.size, invalid, skipped, adjusted, pixelFallback)
@@ -259,6 +266,16 @@ internal object DirectVisionValidator {
 
         val bad = invalid + skipped
         val partial = bad > 0
+        if (names != null && nameCounters != null) {
+            DirectNameDiagnostics.recordExtraction(
+                imageHash = imageHash,
+                rawCandidates = nameCounters.rawCandidates,
+                filtered = nameCounters.filtered,
+                deduplicated = nameCounters.deduplicated,
+                kept = if (partial) 0 else names.size,
+                partial = partial,
+            )
+        }
         val observations = if (wantObservations && names != null && !partial) {
             visualObservations(evidenceRows, names, memoryObj)
         } else {
@@ -373,6 +390,7 @@ internal object DirectVisionValidator {
         val groups = mutableListOf<ValidGroup>()
         val evidenceRows = mutableListOf<EvidenceRow>()
         val names = if (hasMemory) mutableListOf<NameEntry>() else null
+        val nameCounters = if (hasMemory) NameCollectCounters() else null
         val seenKeptIds = mutableSetOf<Int>()
 
         var filteredEmpty = 0
@@ -389,7 +407,7 @@ internal object DirectVisionValidator {
             }
             val id = parseRegionId(row["id"])
             if (id == null) {
-                unknownId++
+                malformed++
                 continue
             }
             val detected = regionById[id]
@@ -402,24 +420,37 @@ internal object DirectVisionValidator {
                 continue
             }
 
-            val zh = firstString(row, "zh", "translation").orEmpty().trim()
-            val src = firstString(row, "src", "ko", "ja", "source").orEmpty().trim()
-            if (zh.isEmpty()) {
-                filteredEmpty++
+            val rawZh = firstString(row, "zh", "translation")
+            if (rawZh == null) {
+                malformed++
                 continue
             }
+            val zh = rawZh.trim()
+            val src = firstString(row, "src", "ko", "ja", "source").orEmpty().trim()
             if (zh.length > MAX_TEXT_LENGTH || src.length > MAX_TEXT_LENGTH) {
                 malformed++
                 continue
             }
-            if (detected.box.size != 4) {
+            if (zh.isEmpty()) {
+                filteredEmpty++
+                continue
+            }
+            if (w <= 0 || h <= 0 || detected.box.size != 4) {
                 malformed++
                 continue
             }
-            val l = detected.box[0].coerceIn(0, w)
-            val t = detected.box[1].coerceIn(0, h)
-            val r = detected.box[2].coerceIn(0, w)
-            val b = detected.box[3].coerceIn(0, h)
+            val rawL = detected.box[0]
+            val rawT = detected.box[1]
+            val rawR = detected.box[2]
+            val rawB = detected.box[3]
+            if (rawR <= rawL || rawB <= rawT) {
+                malformed++
+                continue
+            }
+            val l = rawL.coerceIn(0, w)
+            val t = rawT.coerceIn(0, h)
+            val r = rawR.coerceIn(0, w)
+            val b = rawB.coerceIn(0, h)
             if (r - l < 4 || b - t < 4) {
                 malformed++
                 continue
@@ -433,14 +464,15 @@ internal object DirectVisionValidator {
                 evidenceRows.add(EvidenceRow(src, zh, row["facts"] as? JsonArray))
             }
             if (names != null && names.size < MAX_NAMES) {
-                collectNames(row, src, zh, names)
+                collectNames(row, src, zh, names, nameCounters)
             }
         }
 
         if (names != null && names.size < MAX_NAMES) {
-            collectTopLevelNames(root, groups, names)
+            collectTopLevelNames(root, groups, names, nameCounters)
         }
 
+        val partial = malformed > 0 || unknownId > maxOf(2, rows.size / 4)
         val stats = MarkedStats(
             received = rows.size,
             kept = groups.size,
@@ -449,7 +481,7 @@ internal object DirectVisionValidator {
             unknownId = unknownId,
             malformed = malformed,
             emptySrc = emptySrc,
-            namesCollected = names?.size ?: 0,
+            namesCollected = if (partial) 0 else (names?.size ?: 0),
         )
         if (BuildConfig.DEBUG) {
             runCatching {
@@ -458,18 +490,31 @@ internal object DirectVisionValidator {
                     "marked page=${w}x$h source=$regionSource detected=${detectedRegions.size} " +
                         "received=${rows.size} kept=${groups.size} filteredEmpty=$filteredEmpty " +
                         "dup=$duplicateId unknown=$unknownId malformed=$malformed " +
-                        "emptySrc=$emptySrc names=${names?.size ?: -1}",
+                        "emptySrc=$emptySrc names=${if (partial) 0 else (names?.size ?: -1)}",
                 )
             }
         }
         onReport(stats)
 
         if (groups.isEmpty()) {
-            throw DirectVisionException("结果校验", "本页没有识别到可译文字")
+            val message = if (malformed > 0 || unknownId > 0) {
+                "编号译文结果损坏，无法排版"
+            } else {
+                "本页没有识别到可译文字"
+            }
+            throw DirectVisionException("结果校验", message)
         }
 
-        val abnormal = unknownId + malformed
-        val partial = abnormal > maxOf(2, rows.size / 4)
+        if (names != null && nameCounters != null) {
+            DirectNameDiagnostics.recordExtraction(
+                imageHash = imageHash,
+                rawCandidates = nameCounters.rawCandidates,
+                filtered = nameCounters.filtered,
+                deduplicated = nameCounters.deduplicated,
+                kept = if (partial) 0 else names.size,
+                partial = partial,
+            )
+        }
         val observations = if (wantObservations && names != null && !partial) {
             visualObservations(evidenceRows, names, memoryObj)
         } else {
@@ -649,6 +694,7 @@ internal object DirectVisionValidator {
 
     private fun parseRegionId(el: JsonElement?): Int? {
         val prim = el as? JsonPrimitive ?: return null
+        if (prim is JsonNull) return null
         val content = prim.content.trim()
         if (content.isEmpty()) return null
         return content.toIntOrNull()?.takeIf { it > 0 }
@@ -740,18 +786,53 @@ internal object DirectVisionValidator {
         return -1
     }
 
-    private fun collectNames(row: JsonObject, groupSrc: String, groupZh: String, out: MutableList<NameEntry>) {
-        val rawNames = row["names"] as? JsonArray ?: return
+    private fun collectNames(
+        row: JsonObject,
+        groupSrc: String,
+        groupZh: String,
+        out: MutableList<NameEntry>,
+        counters: NameCollectCounters? = null,
+    ) {
+        val rawField = row["names"] ?: return
+        if (rawField is JsonNull) return
+        val rawNames = rawField as? JsonArray
+        if (rawNames == null) {
+            counters?.let {
+                it.rawCandidates++
+                it.filtered++
+            }
+            return
+        }
         for (el in rawNames.take(8)) {
-            val entry = el as? JsonObject ?: continue
-            val src = firstString(entry, "src") ?: continue
-            val zh = firstString(entry, "zh") ?: continue
-            val kind = firstString(entry, "kind") ?: continue
-            if (kind !in validKinds) continue
-            if (!isProperName(src) || !isProperName(zh)) continue
-            if (src in genericNames || zh in genericNames) continue
-            if (!containsHan(zh) || src !in groupSrc || zh !in groupZh) continue
-            if (out.any { it.src == src && it.zh == zh && it.kind == kind }) continue
+            counters?.let { it.rawCandidates++ }
+            val entry = el as? JsonObject
+            if (entry == null) {
+                counters?.let { it.filtered++ }
+                continue
+            }
+            val src = firstString(entry, "src")
+            val zh = firstString(entry, "zh")
+            val kind = firstString(entry, "kind")
+            if (src == null || zh == null || kind == null || kind !in validKinds) {
+                counters?.let { it.filtered++ }
+                continue
+            }
+            if (!isProperName(src) || !isProperName(zh)) {
+                counters?.let { it.filtered++ }
+                continue
+            }
+            if (src in genericNames || zh in genericNames) {
+                counters?.let { it.filtered++ }
+                continue
+            }
+            if (!containsHan(zh) || src !in groupSrc || zh !in groupZh) {
+                counters?.let { it.filtered++ }
+                continue
+            }
+            if (out.any { it.src == src && it.zh == zh && it.kind == kind }) {
+                counters?.let { it.deduplicated++ }
+                continue
+            }
             val evidence = "${excerpt(groupSrc, src)} → ${excerpt(groupZh, zh)}"
             out.add(NameEntry(src, zh, kind, evidence))
             if (out.size >= MAX_NAMES) break
@@ -763,21 +844,55 @@ internal object DirectVisionValidator {
         root: JsonElement,
         groups: List<ValidGroup>,
         out: MutableList<NameEntry>,
+        counters: NameCollectCounters? = null,
     ) {
         val obj = root as? JsonObject ?: return
-        val rawNames = obj["names"] as? JsonArray ?: return
+        val rawField = obj["names"] ?: return
+        if (rawField is JsonNull) return
+        val rawNames = rawField as? JsonArray
+        if (rawNames == null) {
+            counters?.let {
+                it.rawCandidates++
+                it.filtered++
+            }
+            return
+        }
         if (groups.isEmpty() || out.size >= MAX_NAMES) return
         for (el in rawNames.take(MAX_NAMES)) {
-            val entry = el as? JsonObject ?: continue
-            val src = firstString(entry, "src") ?: continue
-            val zh = firstString(entry, "zh") ?: continue
-            val kind = firstString(entry, "kind") ?: continue
-            if (kind !in validKinds) continue
-            if (!isProperName(src) || !isProperName(zh)) continue
-            if (src in genericNames || zh in genericNames) continue
-            if (!containsHan(zh)) continue
-            if (out.any { it.src == src && it.zh == zh && it.kind == kind }) continue
-            val matched = groups.firstOrNull { g -> src in g.src && zh in g.zh } ?: continue
+            counters?.let { it.rawCandidates++ }
+            val entry = el as? JsonObject
+            if (entry == null) {
+                counters?.let { it.filtered++ }
+                continue
+            }
+            val src = firstString(entry, "src")
+            val zh = firstString(entry, "zh")
+            val kind = firstString(entry, "kind")
+            if (src == null || zh == null || kind == null || kind !in validKinds) {
+                counters?.let { it.filtered++ }
+                continue
+            }
+            if (!isProperName(src) || !isProperName(zh)) {
+                counters?.let { it.filtered++ }
+                continue
+            }
+            if (src in genericNames || zh in genericNames) {
+                counters?.let { it.filtered++ }
+                continue
+            }
+            if (!containsHan(zh)) {
+                counters?.let { it.filtered++ }
+                continue
+            }
+            if (out.any { it.src == src && it.zh == zh && it.kind == kind }) {
+                counters?.let { it.deduplicated++ }
+                continue
+            }
+            val matched = groups.firstOrNull { g -> src in g.src && zh in g.zh }
+            if (matched == null) {
+                counters?.let { it.filtered++ }
+                continue
+            }
             val evidence = "${excerpt(matched.src, src)} → ${excerpt(matched.zh, zh)}"
             out.add(NameEntry(src, zh, kind, evidence))
             if (out.size >= MAX_NAMES) break

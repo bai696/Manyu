@@ -196,4 +196,48 @@ class ManyuSearchRankingTest {
         val kana = listOf(hit(1, "ナルト"))
         rankSearchWorks("なると", kana.map { it.asVariant() }).single().relevance shouldBe 0
     }
+
+    @Test
+    fun `empty error and loading transitions preserve ranked input identity`() {
+        val s1 = mockk<Source>().apply {
+            every { id } returns 1L
+            every { lang } returns "zh"
+            every { name } returns "S1"
+        }
+        val s2 = mockk<Source>().apply {
+            every { id } returns 2L
+            every { lang } returns "zh"
+            every { name } returns "S2"
+        }
+        val s3 = mockk<Source>().apply {
+            every { id } returns 3L
+            every { lang } returns "all"
+            every { name } returns "S3"
+        }
+        val m1 = Manga.create().copy(id = 1L, title = "一人之下", source = 1L, url = "/1")
+        val m2 = Manga.create().copy(id = 2L, title = "一人之下", source = 3L, url = "/2")
+        val hit1 = SearchItemResult.Success(listOf(m1))
+
+        val initial = mapOf(s1 to hit1, s2 to SearchItemResult.Loading)
+        val afterEmptyAndLoading = mapOf(
+            s1 to hit1,
+            s2 to SearchItemResult.Success(emptyList()),
+            s3 to SearchItemResult.Loading,
+        )
+        val afterError = mapOf(
+            s1 to hit1,
+            s2 to SearchItemResult.Error(IllegalStateException("fail")),
+            s3 to SearchItemResult.Loading,
+        )
+        val afterNewHit = mapOf(
+            s1 to hit1,
+            s2 to SearchItemResult.Success(emptyList()),
+            s3 to SearchItemResult.Success(listOf(m2)),
+        )
+
+        hasSameRankedInput(initial, afterEmptyAndLoading) shouldBe true
+        hasSameRankedInput(initial, afterError) shouldBe true
+        hasSameRankedInput(initial, afterNewHit) shouldBe false
+        hasSameRankedInput(afterNewHit, initial) shouldBe false
+    }
 }
